@@ -1855,10 +1855,8 @@ class PurchaseReturnCreate(BaseModel):
     batch_number: str
     expiry_date: str
     return_quantity: float
-    purchase_rate: float
     reason: Literal["Expired", "Damaged", "Wrong Item", "Other"]
     notes: str = ""
-    adjust_distributor_ledger: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -1960,13 +1958,6 @@ class PurchaseReturnCreate(BaseModel):
             raise ValueError("return_quantity must be greater than zero")
         return value
 
-    @field_validator("purchase_rate")
-    @classmethod
-    def require_positive_purchase_rate(cls, value):
-        if value <= 0:
-            raise ValueError("purchase_rate must be greater than zero")
-        return value
-
 
 PURCHASE_RETURN_UPDATE_DISPLAY_FIELDS = {
     "id",
@@ -2006,12 +1997,10 @@ class PurchaseReturnUpdate(BaseModel):
     return_date: Optional[str] = None
     reason: Optional[Literal["Expired", "Damaged", "Wrong Item", "Other"]] = None
     return_quantity: Optional[float] = None
-    purchase_rate: Optional[float] = None
     expiry_date: Optional[str] = None
     notes: Optional[str] = None
     distributor: Optional[str] = None
     distributor_id: Optional[str] = None
-    adjust_distributor_ledger: Optional[bool] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -2069,13 +2058,6 @@ class PurchaseReturnUpdate(BaseModel):
     def validate_return_quantity(cls, value):
         if value is not None and value <= 0:
             raise ValueError("return_quantity must be greater than zero")
-        return value
-
-    @field_validator("purchase_rate")
-    @classmethod
-    def validate_purchase_rate(cls, value):
-        if value is not None and value <= 0:
-            raise ValueError("purchase_rate must be greater than zero")
         return value
 
     @field_validator("notes", mode="before")
@@ -9813,14 +9795,6 @@ async def _find_purchase_return_medicine(payload: PurchaseReturnCreate, session=
         if expiry_matches:
             candidates = expiry_matches
 
-    if payload.purchase_rate not in (None, ""):
-        rate_matches = [
-            medicine for medicine in candidates
-            if _round_money(_to_decimal(medicine.get("purchase_price"))) == _round_money(_to_decimal(payload.purchase_rate))
-        ]
-        if rate_matches:
-            candidates = rate_matches
-
     medicine = candidates[0] if len(candidates) == 1 else None
 
     if not medicine:
@@ -10226,10 +10200,6 @@ async def create_purchase_return(
         else payload.distributor
     )
 
-    return_amount = _purchase_return_credit({
-        "return_quantity": payload.return_quantity,
-        "purchase_rate": payload.purchase_rate,
-    })
     now = datetime.now(timezone.utc).isoformat()
 
     purchase_return = {
@@ -10243,33 +10213,17 @@ async def create_purchase_return(
         "batch_number": payload.batch_number,
         "expiry_date": payload.expiry_date,
         "return_quantity": payload.return_quantity,
-        "purchase_rate": _money_float(_to_decimal(payload.purchase_rate)),
-        "discount_percent": _money_float(_to_decimal(medicine.get("discount_percent", 0))),
-        "gst_rate": _money_float(_to_decimal(medicine.get("gst_rate"))),
-        "return_amount": return_amount,
         "reason": payload.reason,
         "notes": payload.notes,
-        "adjust_distributor_ledger": payload.adjust_distributor_ledger,
-        "ledger_adjusted": payload.adjust_distributor_ledger,
+        "ledger_adjusted": False,
         "ledger_transaction_id": None,
-        "settlement_status": "ledger_adjusted" if payload.adjust_distributor_ledger else "unsettled",
+        "settlement_status": "unsettled",
         "settled_by_po": None,
-        "settled_at": now if payload.adjust_distributor_ledger else None,
+        "settled_at": None,
         "settlement_reference": None,
-        "settled_return_value": return_amount if payload.adjust_distributor_ledger else 0.0,
         "created_at": now,
         "created_by": user.get("name", ""),
     }
-
-    ledger_txn = None
-    if payload.adjust_distributor_ledger:
-        if not distributor_id:
-            raise HTTPException(
-                status_code=400,
-                detail="Distributor ledger adjustment requires a matched distributor",
-            )
-        ledger_txn = _purchase_return_ledger_transaction(purchase_return)
-        purchase_return["ledger_transaction_id"] = ledger_txn["id"]
 
     async def write_records(session=None):
         current_medicine = await _find_purchase_return_medicine(payload, session=session)
@@ -10279,8 +10233,6 @@ async def create_purchase_return(
             session=session,
         )
         await db.purchase_returns.insert_one(purchase_return, session=session)
-        if ledger_txn:
-            await db.distributor_transactions.insert_one(ledger_txn, session=session)
         return _return_public(purchase_return)
 
     async def transaction_operation(session):
@@ -10296,8 +10248,6 @@ async def create_purchase_return(
             )
             stock_deducted = True
             await db.purchase_returns.insert_one(purchase_return)
-            if ledger_txn:
-                await db.distributor_transactions.insert_one(ledger_txn)
         except Exception:
             if stock_deducted:
                 await _set_rounded_stock_delta(
@@ -10381,21 +10331,13 @@ async def update_purchase_return(
     if "expiry_date" in changes:
         changes["expiry_date"] = _normalize_purchase_return_expiry(changes["expiry_date"])
     updated = {**current, **changes}
-    updated["ledger_adjusted"] = bool(updated.get("adjust_distributor_ledger"))
-    updated["purchase_rate"] = _money_float(_to_decimal(updated["purchase_rate"]))
-    if updated.get("gst_rate") is not None:
-        updated["gst_rate"] = _money_float(_to_decimal(updated["gst_rate"]))
-    updated["return_amount"] = _purchase_return_credit(updated)
-    updated["settlement_status"] = "ledger_adjusted" if updated["ledger_adjusted"] else "unsettled"
-    updated["settled_return_value"] = updated["return_amount"] if updated["ledger_adjusted"] else 0.0
+    # New return records are quantity-only. Preserve any legacy ledger fields, but do not recalculate them.
     updated["updated_at"] = datetime.now(timezone.utc).isoformat()
     delta = float(updated["return_quantity"]) - float(current.get("return_quantity", 0) or 0)
 
     async def write(session=None):
         if delta:
             await _set_purchase_return_stock_delta(current["medicine_id"], delta, session=session)
-        ledger_id = await _sync_purchase_return_ledger(current, updated, session=session)
-        updated["ledger_transaction_id"] = ledger_id
         result = await db.purchase_returns.update_one(
             {"id": return_id, "$or": [{"po_adjustment_id": {"$exists": False}}, {"po_adjustment_id": None}]},
             {"$set": {key: value for key, value in updated.items() if key != "_id"}},
@@ -10542,44 +10484,27 @@ async def purchase_return_report(
     returns = await db.purchase_returns.find(query, {"_id": 0}).to_list(10000)
     returns = [item for item in returns if _purchase_return_settlement_status(item) != "deleted"]
 
-    by_distributor = defaultdict(lambda: {"quantity": 0.0, "value": 0.0, "count": 0})
-    by_medicine = defaultdict(lambda: {"quantity": 0.0, "value": 0.0, "count": 0})
-    by_reason = defaultdict(lambda: {"quantity": 0.0, "value": 0.0, "count": 0})
-    by_ledger_status = defaultdict(lambda: {"quantity": 0.0, "value": 0.0, "count": 0})
+    by_distributor = defaultdict(lambda: {"quantity": 0.0, "count": 0})
+    by_medicine = defaultdict(lambda: {"quantity": 0.0, "count": 0})
+    by_reason = defaultdict(lambda: {"quantity": 0.0, "count": 0})
+    by_ledger_status = defaultdict(lambda: {"quantity": 0.0, "count": 0})
     analytics_rows = []
 
     total_quantity = 0.0
-    total_value = 0.0
-    settled_value = 0.0
-    ledger_adjusted_value = 0.0
-    pending_credit_value = 0.0
-    adjusted_in_purchase_value = 0.0
 
-    def add_summary(bucket: dict, key: str, quantity: float, value: float):
+    def add_summary(bucket: dict, key: str, quantity: float):
         bucket[key]["quantity"] += quantity
-        bucket[key]["value"] += value
         bucket[key]["count"] += 1
 
     for item in returns:
         quantity = _safe_float(item.get("return_quantity"))
-        value = _money_float(_to_decimal(quantity) * _to_decimal(_safe_float(item.get("purchase_rate"))))
         total_quantity += quantity
-        total_value += value
         analytics_row = _purchase_return_analytics_row(item)
         status_label = analytics_row["status_label"]
-        if status_label in {"Ledger Adjusted", "Adjusted in Purchase"}:
-            settled_value += value
-        if status_label == "Ledger Adjusted":
-            ledger_adjusted_value += value
-        elif status_label == "Adjusted in Purchase":
-            adjusted_in_purchase_value += value
-        elif status_label == "Credit Pending":
-            pending_credit_value += value
-
-        add_summary(by_distributor, analytics_row["distributor_name"], quantity, value)
-        add_summary(by_medicine, analytics_row["medicine_name"], quantity, value)
-        add_summary(by_reason, item.get("reason") or "Unknown", quantity, value)
-        add_summary(by_ledger_status, status_label, quantity, value)
+        add_summary(by_distributor, analytics_row["distributor_name"], quantity)
+        add_summary(by_medicine, analytics_row["medicine_name"], quantity)
+        add_summary(by_reason, item.get("reason") or "Unknown", quantity)
+        add_summary(by_ledger_status, status_label, quantity)
         analytics_rows.append(analytics_row)
 
     def finalize_summary(bucket: dict) -> List[dict]:
@@ -10588,7 +10513,6 @@ async def purchase_return_report(
             output.append({
                 "name": key,
                 "quantity": round(values["quantity"], 2),
-                "value": round(values["value"], 2),
                 "count": values["count"],
             })
         output.sort(key=lambda row: str(row["name"]).lower())
@@ -10599,17 +10523,6 @@ async def purchase_return_report(
         "end": end,
         "total_returned_quantity": round_qty(total_quantity),
         "returned_quantity": round_qty(total_quantity),
-        "total_return_value": round(total_value, 2),
-        "ledger_adjusted_value": _money_float(_to_decimal(ledger_adjusted_value)),
-        "pending_credit_value": _money_float(_to_decimal(pending_credit_value)),
-        "adjusted_in_purchase_value": _money_float(_to_decimal(adjusted_in_purchase_value)),
-        "summary_buckets": {
-            "Ledger Adjusted Value": _money_float(_to_decimal(ledger_adjusted_value)),
-            "Pending Credit Value": _money_float(_to_decimal(pending_credit_value)),
-            "Adjusted in Purchase Value": _money_float(_to_decimal(adjusted_in_purchase_value)),
-        },
-        "settled_return_value": _money_float(_to_decimal(settled_value)),
-        "unsettled_return_value": _money_float(_to_decimal(total_value) - _to_decimal(settled_value)),
         "return_count": len(returns),
         "returns": [_normalized_purchase_return_money(item) for item in returns],
         "purchase_returns": [_normalized_purchase_return_money(item) for item in returns],
@@ -11054,7 +10967,7 @@ async def add_customer_sale(
 
 async def _dashboard_purchase_return_summary(start: Optional[str] = None, end: Optional[str] = None) -> dict:
     """Return compact dashboard purchase-return totals with count always present."""
-    summary = {"return_records": 0, "units_returned": 0, "returned_value": 0}
+    summary = {"return_records": 0, "units_returned": 0}
     if not hasattr(db, "purchase_returns"):
         return summary
 
@@ -11064,17 +10977,12 @@ async def _dashboard_purchase_return_summary(start: Optional[str] = None, end: O
         if _purchase_return_settlement_status(item) == "deleted":
             continue
         quantity = _safe_float(item.get("return_quantity"))
-        value = _safe_float(item.get("total_value"), None)
-        if value is None:
-            value = _money_float(_to_decimal(quantity) * _to_decimal(_safe_float(item.get("purchase_rate"))))
         summary["return_records"] += 1
         summary["units_returned"] += quantity
-        summary["returned_value"] += value
 
     return {
         "return_records": int(summary["return_records"]),
         "units_returned": round_qty(summary["units_returned"]),
-        "returned_value": _round_ledger_money(summary["returned_value"]),
     }
 
 
