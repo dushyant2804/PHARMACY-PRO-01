@@ -13042,7 +13042,6 @@ class POReturnCreditRow(BaseModel):
                         break
         return result
 
-
 class POCreate(BaseModel):
     distributor_id: str
     distributor_name: str
@@ -13188,7 +13187,7 @@ def _po_purchase_return_credit(item: dict) -> float:
 
 
 async def _resolve_po_purchase_returns(payload: POCreate, allow_po_id: Optional[str] = None) -> Tuple[List[dict], float]:
-    """Resolve physical returns and use only the explicit credit entered on this PO."""
+    """Resolve returns, but use only the credit amount explicitly entered on this PO."""
     return_ids = list(dict.fromkeys(payload.purchase_return_ids))
     returns = []
     if return_ids:
@@ -13199,10 +13198,8 @@ async def _resolve_po_purchase_returns(payload: POCreate, allow_po_id: Optional[
     rows_by_id = {row.id: row for row in payload.purchase_returns if row.id}
     for return_doc in returns:
         row = rows_by_id.get(return_doc.get("id"))
-        if row is None or row.return_credit is None:
-            raise HTTPException(status_code=400, detail="Enter the distributor's actual credit amount for each selected return")
-        if row.return_credit < 0:
-            raise HTTPException(status_code=400, detail="Return credit cannot be negative")
+        if row is None or row.return_credit is None or row.return_credit < 0:
+            raise HTTPException(status_code=400, detail="Enter a non-negative actual credit amount for each selected return")
         return_doc["_manual_po_credit"] = _money_float(_to_decimal(row.return_credit))
 
     def normalized(value):
@@ -13230,14 +13227,12 @@ async def _resolve_po_purchase_returns(payload: POCreate, allow_po_id: Optional[
         "deleted_at": {"$exists": False},
         "settlement_status": {"$ne": "deleted"},
     }
-    candidates = await db.purchase_returns.find(
-        active_return_query, {"_id": 0}
-    ).to_list(10000) if payload.purchase_returns else []
-
+    candidates = await db.purchase_returns.find(active_return_query, {"_id": 0}).to_list(10000) if payload.purchase_returns else []
     known_ids = {item["id"] for item in returns}
+
     for row in payload.purchase_returns:
         if row.return_credit is None or row.return_credit < 0:
-            raise HTTPException(status_code=400, detail="Enter a non-negative distributor credit amount for each return")
+            raise HTTPException(status_code=400, detail="Enter a non-negative actual credit amount for each return")
         if row.return_quantity <= 0 or not row.medicine_name or not row.batch_number:
             raise HTTPException(status_code=400, detail="PO return row requires medicine, batch, and quantity")
 
@@ -13311,7 +13306,7 @@ async def _resolve_po_purchase_returns(payload: POCreate, allow_po_id: Optional[
 
 
 def _apply_po_return_credit(po_totals: dict, returns: List[dict], credit: float) -> dict:
-    """Apply the manually entered distributor credit to the PO payable."""
+    """Apply manually entered distributor credit to the PO payable."""
     credit = _money_float(_to_decimal(credit))
     grand_total = _to_decimal(po_totals.get("grand_total", 0))
     payable = _money_float(max(Decimal("0"), grand_total - _to_decimal(credit)))
