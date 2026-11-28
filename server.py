@@ -9675,7 +9675,7 @@ def _return_public(return_doc: dict) -> dict:
 
 
 def _normalized_purchase_return_money(return_doc: dict) -> dict:
-    """Expose quantity-only return records; never derive historical money values."""
+    """Expose quantity-only return records; never derive financial values."""
     normalized = dict(return_doc)
     for field in ("purchase_rate", "gst_rate", "return_amount", "total_return_value", "settled_return_value"):
         normalized.pop(field, None)
@@ -9725,25 +9725,21 @@ def _purchase_return_report_status_label(return_doc: dict) -> str:
 
 def _purchase_return_analytics_row(return_doc: dict) -> dict:
     quantity = _safe_float(return_doc.get("return_quantity"))
-    purchase_rate = _safe_float(return_doc.get("purchase_rate"))
     medicine_name = return_doc.get("medicine_name") or return_doc.get("medicine") or return_doc.get("name") or "Unknown"
     distributor_name = return_doc.get("distributor_name") or return_doc.get("distributor") or return_doc.get("supplier_name") or "Unknown"
-    return_value = _money_float(_to_decimal(quantity) * _to_decimal(purchase_rate))
     status_label = _purchase_return_report_status_label(return_doc)
     return {
         "medicine_name": medicine_name,
         "distributor_name": distributor_name,
         "return_quantity": round_qty(quantity),
-        "purchase_rate": _money_float(_to_decimal(purchase_rate)),
-        "return_value": return_value,
         "return_date": return_doc.get("return_date") or return_doc.get("date") or return_doc.get("created_at"),
         "status_label": status_label,
-        # Backward-compatible aliases for existing report consumers.
         "medicine": medicine_name,
         "distributor": distributor_name,
         "returned_qty": round_qty(quantity),
         "status": status_label if status_label != "Credit Pending" else "Credit Pending / Recorded Only",
     }
+
 
 async def _find_purchase_return_medicine(payload: PurchaseReturnCreate, session=None) -> dict:
     batch_filter = {"batch_no": payload.batch_number}
