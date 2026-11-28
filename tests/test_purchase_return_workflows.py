@@ -276,32 +276,25 @@ class PurchaseReturnEditDeleteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.status_code, 409)
         self.assertIn("cannot be edited", caught.exception.detail)
 
-    async def test_edit_ledger_adjusted_return_updates_linked_transaction_without_duplicate(self):
+    async def test_legacy_ledger_adjusted_return_cannot_be_edited(self):
         self.fake_db.purchase_returns.rows[0].update({
             "distributor_id": "dist-1", "distributor": "Old Dist",
             "ledger_adjusted": True, "adjust_distributor_ledger": True,
             "ledger_transaction_id": "txn-1", "settlement_status": "ledger_adjusted",
-            "created_at": "2026-06-01T00:00:00+00:00",
         })
         self.fake_db.distributor_transactions.rows.append({
             "id": "txn-1", "return_id": "return-1", "amount": 20, "distributor_id": "dist-1",
         })
         async def fallback_only(operation, fallback):
             return await fallback()
-        payload = PurchaseReturnUpdate(
-            return_date="2026-06-03", purchase_rate=15, return_quantity=1,
-            distributor="New Dist", distributor_id="dist-2", adjust_distributor_ledger=True,
-        )
+        payload = PurchaseReturnUpdate(return_date="2026-06-03", return_quantity=1, distributor="New Dist", distributor_id="dist-2")
         with patch("server.db", self.fake_db), patch("server._run_with_transaction", side_effect=fallback_only):
-            updated = await update_purchase_return("return-1", payload, {"id": "user"})
-        self.assertEqual(updated["ledger_transaction_id"], "txn-1")
-        self.assertEqual(len(self.fake_db.distributor_transactions.rows), 1)
-        txn = self.fake_db.distributor_transactions.rows[0]
-        self.assertEqual(txn["id"], "txn-1")
-        self.assertEqual(txn["amount"], 15.0)
-        self.assertEqual(txn["distributor_id"], "dist-2")
-        self.assertEqual(txn["transaction_date"], "2026-06-03")
-        self.assertEqual(self.fake_db.medicines.rows[0]["purchase_return_units"], 1)
+            with self.assertRaises(HTTPException) as caught:
+                await update_purchase_return("return-1", payload, {"id": "user"})
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertEqual(self.fake_db.distributor_transactions.rows[0]["amount"], 20)
+        self.assertEqual(self.fake_db.purchase_returns.rows[0]["return_quantity"], 2)
+
 
     async def test_delete_restores_stock_soft_deletes_and_linked_return_is_blocked(self):
         async def fallback_only(operation, fallback):
