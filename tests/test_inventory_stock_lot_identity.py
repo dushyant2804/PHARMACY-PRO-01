@@ -230,7 +230,7 @@ class InventoryStockLotIdentityTests(unittest.IsolatedAsyncioTestCase):
             medicine("lot-1", distributor_id="dist-1", distributor="Distributor 1", qty=2),
             medicine("lot-2", distributor_id="dist-2", distributor="Distributor 2", qty=8),
         ]
-        payload = PurchaseReturnCreate(return_date="2026-06-30", distributor="Distributor 2", distributor_id="dist-2", medicine_name="Medicine A", batch_number="ABC123", expiry_date="2028-01-01", return_quantity=1, purchase_rate=10, reason="Expired")
+        payload = PurchaseReturnCreate(return_date="2026-06-30", distributor="Distributor 2", distributor_id="dist-2", medicine_name="Medicine A", batch_number="ABC123", expiry_date="2028-01-01", return_quantity=1, reason="Expired")
         with patch("server.db", SimpleNamespace(medicines=Collection(rows))):
             match = await _find_purchase_return_medicine(payload)
         self.assertEqual(match["id"], "lot-2")
