@@ -9714,21 +9714,6 @@ async def _find_purchase_return_medicine(payload: PurchaseReturnCreate, session=
         "status": status_label if status_label != "Credit Pending" else "Credit Pending / Recorded Only",
     }
 
-   "subtype": "Purchase Return / Expiry Return",
-        "direction": "credit_adjustment",
-        "amount": _money_float(_to_decimal(return_doc["return_amount"])),
-        "reference": return_doc["id"],
-        "return_id": return_doc["id"],
-        "notes": (
-            f"{return_doc.get('medicine_name', '')}, "
-            f"Batch {return_doc.get('batch_number', '')}, "
-            f"Qty {return_doc.get('return_quantity', 0)}, "
-            f"Reason: {return_doc.get('reason', '')}"
-        ),
-        "created_at": return_doc.get("return_date") or return_doc.get("created_at"),
-        "transaction_date": return_doc.get("return_date") or return_doc.get("created_at"),
-        "date": return_doc.get("return_date") or return_doc.get("created_at"),
-    }
 
 
 def _normalized_stock_match_value(value) -> str:
@@ -10179,30 +10164,6 @@ async def _restore_purchase_return_stock_if_present(medicine_id: Optional[str], 
     return bool(result and result.modified_count == 1)
 
 
-async def _sync_purchase_return_ledger(old: dict, updated: dict, session=None):
-    existing_id = old.get("ledger_transaction_id")
-    should_adjust = bool(updated.get("adjust_distributor_ledger"))
-    if should_adjust and not updated.get("distributor_id"):
-        raise HTTPException(status_code=400, detail="Distributor ledger adjustment requires a matched distributor")
-
-    if not should_adjust:
-        if existing_id:
-            await db.distributor_transactions.delete_one({"id": existing_id, "return_id": old["id"]}, session=session)
-        return None
-
-    transaction = _purchase_return_ledger_transaction(updated)
-    if existing_id:
-        transaction["id"] = existing_id
-        result = await db.distributor_transactions.update_one(
-            {"id": existing_id, "return_id": old["id"]},
-            {"$set": transaction},
-            session=session,
-        )
-        if not result or (getattr(result, "matched_count", result.modified_count) != 1 and result.modified_count != 1):
-            await db.distributor_transactions.insert_one(transaction, session=session)
-        return existing_id
-    await db.distributor_transactions.insert_one(transaction, session=session)
-    return transaction["id"]
 
 
 @api_router.patch("/purchase-returns/{return_id}")
