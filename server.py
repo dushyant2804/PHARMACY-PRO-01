@@ -8355,39 +8355,10 @@ async def _canonical_distributor_ledger_transactions(
             if not po_id:
                 continue
 
-            saved_credit = max(
-                _to_decimal(po.get("purchase_return_credit")),
-                _to_decimal(po.get("purchase_return_adjustment")),
-            )
-            if saved_credit > 0:
+            # Legacy PO credit values are not reconstructed from return quantities.
+            # A manually entered credit saved on the PO remains authoritative.
+            if po.get("purchase_return_credit_manual"):
                 continue
-
-            linked_returns = list(returns_by_po.get(po_id, []))
-            for return_id in (po.get("purchase_return_ids") or []):
-                item = returns_by_id.get(str(return_id))
-                if (
-                    item
-                    and item not in linked_returns
-                    and not item.get("deleted_at")
-                    and not item.get("voided_at")
-                    and str(item.get("settlement_status") or "").lower() != "deleted"
-                ):
-                    linked_returns.append(item)
-
-            if linked_returns:
-                credit = _money_float(sum(
-                    (_to_decimal(_purchase_return_credit(item)) for item in linked_returns),
-                    Decimal("0"),
-                ))
-                if credit > 0:
-                    po["purchase_return_credit"] = credit
-                    po["purchase_return_adjustment"] = credit
-                    gross = _to_decimal(
-                        po.get("grand_total", po.get("total", po.get("amount", 0)))
-                    )
-                    adjusted = _money_float(max(Decimal("0"), gross - _to_decimal(credit)))
-                    po["final_payable_total"] = adjusted
-                    po["subtotal_after_purchase_return"] = adjusted
 
     po_by_id = {}
 
@@ -13340,20 +13311,15 @@ async def _resolve_po_purchase_returns(payload: POCreate, allow_po_id: Optional[
 
 
 def _apply_po_return_credit(po_totals: dict, returns: List[dict], credit: float) -> dict:
+    """Apply the manually entered distributor credit to the PO payable."""
     credit = _money_float(_to_decimal(credit))
-
-    # Purchase return credit must reduce the final PO payable amount,
-    # including GST and other charges already included in grand_total.
     grand_total = _to_decimal(po_totals.get("grand_total", 0))
-    payable = _money_float(
-        max(Decimal("0"), grand_total - _to_decimal(credit))
-    )
-
+    payable = _money_float(max(Decimal("0"), grand_total - _to_decimal(credit)))
     return {
         "purchase_return_ids": [item["id"] for item in returns],
         "purchase_return_adjustment": credit,
         "purchase_return_credit": credit,
-
+        "purchase_return_credit_manual": True,
         "purchase_return_details": [
             {
                 "id": item["id"],
@@ -13361,24 +13327,11 @@ def _apply_po_return_credit(po_totals: dict, returns: List[dict], credit: float)
                 "medicine_name": item.get("medicine_name"),
                 "batch_number": item.get("batch_number"),
                 "expiry_date": item.get("expiry_date"),
-                "return_quantity": _money_float(
-                    _to_decimal(item.get("return_quantity", 0))
-                ),
-                "purchase_rate": _money_float(
-                    _to_decimal(item.get("purchase_rate", 0))
-                ),
-                "gst_rate": (
-                    _money_float(_to_decimal(item.get("gst_rate")))
-                    if item.get("gst_rate") is not None
-                    else None
-                ),
-                "return_amount": _money_float(
-                    _to_decimal(item.get("return_amount", 0))
-                ),
+                "return_quantity": _money_float(_to_decimal(item.get("return_quantity", 0))),
+                "return_credit": _money_float(_to_decimal(item.get("_manual_po_credit", 0))),
             }
             for item in returns
         ],
-
         "subtotal_after_purchase_return": payable,
         "final_payable_total": payable,
     }
@@ -13419,7 +13372,6 @@ async def eligible_po_purchase_returns(distributor_id: str, user: dict = Depends
             continue
         medicine = await db.medicines.find_one({"id": item.get("medicine_id")}, {"_id": 0}) if item.get("medicine_id") else None
         medicine = medicine or {}
-        credit = _purchase_return_credit(item)
         result.append({
             "id": item["id"], "medicine_id": item.get("medicine_id"),
             "medicine_name": item.get("medicine_name") or medicine.get("name"),
@@ -13427,14 +13379,10 @@ async def eligible_po_purchase_returns(distributor_id: str, user: dict = Depends
             "expiry_date": item.get("expiry_date") or medicine.get("expiry_date"),
             "manufacturer": item.get("manufacturer") or medicine.get("manufacturer"),
             "category": item.get("category") or medicine.get("category"),
-            "purchase_rate": float(item.get("purchase_rate", medicine.get("purchase_price", 0)) or 0),
-            "mrp": float(item.get("mrp", medicine.get("mrp", 0)) or 0),
-            "gst_rate": float(item.get("gst_rate", medicine.get("gst_rate", 0)) or 0),
             "available_return_quantity": float(item.get("return_quantity", 0) or 0),
             "return_quantity": float(item.get("return_quantity", 0) or 0),
             "distributor_id": item.get("distributor_id"),
             "distributor_name": item.get("distributor") or item.get("distributor_name"),
-            "calculated_return_credit_amount": credit, "return_amount": credit,
             "return_date": item.get("return_date"),
         })
     return result
