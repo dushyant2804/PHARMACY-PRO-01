@@ -106,7 +106,7 @@ class PurchaseOrderReturnMergeTests(unittest.IsolatedAsyncioTestCase):
             "return_quantity": 2, "purchase_rate": 10, "gst_rate": 5, "reason": "Expired",
         }
         fake_db = SimpleNamespace(purchase_returns=Collection([existing]), medicines=Collection([]))
-        row = POReturnCreditRow(medicine_name="Qutan 50", medicine_key="qutan 50::B1", batch_number="B1", expiry_date="12/27", return_quantity=2, purchase_rate=10, gst_rate=5, reason="Expired")
+        row = POReturnCreditRow(medicine_name="Qutan 50", medicine_key="qutan 50::B1", batch_number="B1", expiry_date="12/27", return_quantity=2, return_credit=20, reason="Expired")
         with patch("server.db", fake_db), patch("server._set_purchase_return_stock_delta", new=AsyncMock()) as stock_delta:
             returns, credit = await _resolve_po_purchase_returns(self.payload([row]))
         self.assertEqual([item["id"] for item in returns], ["return-1"])
@@ -144,7 +144,7 @@ class PurchaseOrderReturnMergeTests(unittest.IsolatedAsyncioTestCase):
         fake_db = SimpleNamespace(purchase_returns=Collection([existing]), medicines=Collection([]))
         row = POReturnCreditRow(
             medicine_name="Qutan 50", batch_number="B1", expiry_date="12/27",
-            return_quantity=2, purchase_rate=10, reason="Expired",
+            return_quantity=2, return_credit=20, reason="Expired",
         )
         with patch("server.db", fake_db), patch("server._set_purchase_return_stock_delta", new=AsyncMock()) as stock_delta:
             returns, credit = await _resolve_po_purchase_returns(self.payload([row]))
@@ -171,7 +171,7 @@ class PurchaseOrderReturnMergeTests(unittest.IsolatedAsyncioTestCase):
     async def test_inline_po_return_without_match_creates_once_without_ledger(self):
         medicine = {"id": "med-1", "name": "Saltum DS", "batch_no": "B2", "medicine_key": "saltum ds::B2", "gst_rate": 5}
         fake_db = SimpleNamespace(purchase_returns=Collection([]), medicines=Collection([medicine]))
-        row = POReturnCreditRow(medicine_name="Saltum DS", batch_number="B2", expiry_date="11/27", return_quantity=2, purchase_rate=15)
+        row = POReturnCreditRow(medicine_name="Saltum DS", batch_number="B2", expiry_date="11/27", return_quantity=2, return_credit=30)
         with patch("server.db", fake_db), patch("server._set_purchase_return_stock_delta", new=AsyncMock()) as stock_delta:
             returns, credit = await _resolve_po_purchase_returns(self.payload([row]))
         self.assertEqual(len(fake_db.purchase_returns.rows), 1)
@@ -226,16 +226,16 @@ class PurchaseReturnEditDeleteTests(unittest.IsolatedAsyncioTestCase):
         async def fallback_only(operation, fallback):
             return await fallback()
         payload = PurchaseReturnUpdate(
-            return_date="2026-06-02", reason="Damaged", notes="Updated",
-            purchase_rate=12, adjust_distributor_ledger=False,
+            return_date="2026-06-02", reason="Damaged", notes="Updated", return_quantity=1,
         )
         with patch("server.db", self.fake_db), patch("server._run_with_transaction", side_effect=fallback_only):
             updated = await update_purchase_return("return-1", payload, {"id": "user"})
         self.assertEqual(updated["return_date"], "2026-06-02")
         self.assertEqual(updated["reason"], "Damaged")
         self.assertEqual(updated["notes"], "Updated")
-        self.assertEqual(updated["purchase_rate"], 12.0)
-        self.assertEqual(updated["return_amount"], 24.0)
+        self.assertEqual(updated["return_quantity"], 1.0)
+        self.assertNotIn("purchase_rate", updated)
+        self.assertNotIn("return_amount", updated)
 
     async def test_edit_accepts_frontend_display_fields_and_mm_yy_expiry(self):
         async def fallback_only(operation, fallback):
