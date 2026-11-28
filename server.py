@@ -9672,20 +9672,15 @@ def _purchase_return_analytics_row(return_doc: dict) -> dict:
 
 async def _find_purchase_return_medicine(payload: PurchaseReturnCreate, session=None) -> dict:
     batch_filter = {"batch_no": payload.batch_number}
-    lookup_filters = [
-        {**batch_filter, "name": payload.medicine_name},
-    ]
+    lookup_filters = [{**batch_filter, "name": payload.medicine_name}]
 
     if payload.medicine_key:
         lookup_filters.append({**batch_filter, "medicine_key": payload.medicine_key})
-
     if payload.medicine_id:
         lookup_filters.append({"id": payload.medicine_id})
 
     candidates = await db.medicines.find(
-        {"$or": lookup_filters},
-        {"_id": 0},
-        session=session,
+        {"$or": lookup_filters}, {"_id": 0}, session=session,
     ).to_list(10000)
 
     distributor_id = _normalized_stock_match_value(payload.distributor_id or payload.distributor)
@@ -9696,24 +9691,34 @@ async def _find_purchase_return_medicine(payload: PurchaseReturnCreate, session=
             if (
                 distributor_id
                 and _normalized_stock_match_value(medicine.get("distributor_id")) == distributor_id
+            ) or (
+                distributor_name
+                and _normalized_stock_match_value(medicine.get("distributor_name") or medicine.get("distributor")) == distributor_name
             )
-            ordef _purchase_return_analytics_row(return_doc: dict) -> dict:
-    quantity = _safe_float(return_doc.get("return_quantity"))
-    medicine_name = return_doc.get("medicine_name") or return_doc.get("medicine") or return_doc.get("name") or "Unknown"
-    distributor_name = return_doc.get("distributor_name") or return_doc.get("distributor") or return_doc.get("supplier_name") or "Unknown"
-    status_label = _purchase_return_report_status_label(return_doc)
-    return {
-        "medicine_name": medicine_name,
-        "distributor_name": distributor_name,
-        "return_quantity": round_qty(quantity),
-        "return_date": return_doc.get("return_date") or return_doc.get("date") or return_doc.get("created_at"),
-        "status_label": status_label,
-        "medicine": medicine_name,
-        "distributor": distributor_name,
-        "returned_qty": round_qty(quantity),
-        "status": status_label if status_label != "Credit Pending" else "Credit Pending / Recorded Only",
-    }
+        ]
+        if distributor_matches:
+            candidates = distributor_matches
 
+    if payload.expiry_date:
+        expiry = _normalized_stock_expiry(payload.expiry_date)
+        expiry_matches = [
+            medicine for medicine in candidates
+            if _normalized_stock_expiry(medicine.get("expiry_date")) == expiry
+        ]
+        if expiry_matches:
+            candidates = expiry_matches
+
+    medicine = candidates[0] if len(candidates) == 1 else None
+    if not medicine:
+        raise HTTPException(status_code=400, detail="Medicine stock lot not found or ambiguous")
+    return medicine
+
+
+def _normalize_purchase_return_expiry(value: Optional[str]) -> Optional[str]:
+    if value in (None, ""):
+        return value
+    parsed = parse_expiry_date(value)
+    return parsed.isoformat() if parsed else value
 
 
 def _normalized_stock_match_value(value) -> str:
