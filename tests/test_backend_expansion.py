@@ -396,7 +396,7 @@ class VersionAndSignupContractTest(unittest.IsolatedAsyncioTestCase):
 
 
 class PurchaseOrderReturnAdjustmentTest(unittest.TestCase):
-    def test_purchase_return_credit_is_calculated_from_selected_returns(self):
+    def test_purchase_return_credit_uses_manual_amount_saved_on_po(self):
         payload = POCreate(
             distributor_id="dist-1", distributor_name="Distributor", invoice_ref="INV-1",
             items=[POItem(name="Medicine", batch_no="B1", quantity=10, purchase_price=10, mrp=12, gst_rate=0)],
@@ -404,8 +404,8 @@ class PurchaseOrderReturnAdjustmentTest(unittest.TestCase):
         )
         totals = _calculate_purchase_order_totals(payload)
         adjustment = _apply_po_return_credit(totals, [
-            {"id": "return-1", "medicine_name": "Medicine", "batch_number": "B0", "return_amount": 15},
-            {"id": "return-2", "medicine_name": "Medicine", "batch_number": "B9", "return_amount": 10},
+            {"id": "return-1", "medicine_name": "Medicine", "batch_number": "B0", "return_quantity": 2, "_manual_po_credit": 15},
+            {"id": "return-2", "medicine_name": "Medicine", "batch_number": "B9", "return_quantity": 1, "_manual_po_credit": 10},
         ], 25)
         self.assertEqual(adjustment["purchase_return_adjustment"], 25)
         self.assertEqual(adjustment["final_payable_total"], 75)
@@ -486,7 +486,7 @@ class AnalyticsAndReturnContractTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({key: value["count"] for key, value in buckets.items()}, {"expired": 1, "within_30_days": 1, "within_90_days": 1, "safe": 1})
         self.assertEqual(buckets["safe"]["units"], 3.0)
 
-    async def test_eligible_purchase_return_has_batch_metadata_and_calculated_credit(self):
+    async def test_eligible_purchase_return_has_batch_metadata_without_any_credit_value(self):
         from types import SimpleNamespace
         from unittest.mock import patch
         from server import eligible_po_purchase_returns
@@ -497,8 +497,9 @@ class AnalyticsAndReturnContractTest(unittest.IsolatedAsyncioTestCase):
         with patch("server.db", fake_db):
             result = await eligible_po_purchase_returns("dist-1", {"id": "user"})
 
-        self.assertEqual(result[0]["calculated_return_credit_amount"], 37.5)
-        self.assertEqual(result[0]["return_amount"], 37.5)
+        self.assertNotIn("calculated_return_credit_amount", result[0])
+        self.assertNotIn("return_amount", result[0])
+        self.assertNotIn("purchase_rate", result[0])
         self.assertEqual(result[0]["available_return_quantity"], 3.0)
         self.assertEqual(result[0]["manufacturer"], "Maker")
         self.assertEqual(result[0]["distributor_id"], "dist-1")
@@ -563,7 +564,8 @@ class TableActionAliasContractTest(unittest.TestCase):
         self.assertEqual(normalized["medicine_id"], "med-1")
         self.assertEqual(normalized["distributor_id"], "dist-1")
         self.assertEqual(normalized["batch_no"], "B1")
-        self.assertEqual(normalized["return_amount"], 20.0)
+        self.assertNotIn("return_amount", normalized)
+        self.assertNotIn("purchase_rate", normalized)
         self.assertIn("status", normalized)
 
 
