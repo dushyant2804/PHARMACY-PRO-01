@@ -1873,7 +1873,6 @@ class PurchaseReturnCreate(BaseModel):
             "batch_number": ("batch", "batch_no"),
             "expiry_date": ("expiry",),
             "return_quantity": ("quantity",),
-            "purchase_rate": ("rate",),
         }
 
         for field_name, aliases in alias_fields.items():
@@ -2029,7 +2028,6 @@ class PurchaseReturnUpdate(BaseModel):
             "batch_number": ("batch", "batch_no", "batch_label"),
             "expiry_date": ("expiry",),
             "return_quantity": ("quantity",),
-            "purchase_rate": ("rate",),
         }
         for field_name, aliases in alias_fields.items():
             if normalized.get(field_name) not in (None, ""):
