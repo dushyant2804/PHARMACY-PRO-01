@@ -13049,9 +13049,7 @@ class POReturnCreditRow(BaseModel):
     batch_number: str = ""
     expiry_date: str = ""
     return_quantity: float = 0
-    purchase_rate: float = 0
-    discount_percent: Optional[float] = None
-    gst_rate: Optional[float] = None
+    return_credit: Optional[float] = None
     reason: Optional[str] = None
     notes: str = ""
 
@@ -13064,7 +13062,7 @@ class POReturnCreditRow(BaseModel):
         for field, aliases in {
             "medicine_name": ("name",), "batch_number": ("batch", "batch_no"),
             "expiry_date": ("expiry",), "return_quantity": ("quantity",),
-            "purchase_rate": ("rate", "purchase_price"), "gst_rate": ("gst",),
+            "return_credit": ("credit_amount", "manual_credit", "credit"),
         }.items():
             if result.get(field) in (None, ""):
                 for alias in aliases:
@@ -13219,7 +13217,7 @@ def _po_purchase_return_credit(item: dict) -> float:
 
 
 async def _resolve_po_purchase_returns(payload: POCreate, allow_po_id: Optional[str] = None) -> Tuple[List[dict], float]:
-    """Resolve selected IDs and inline PO credit rows to one physical return each."""
+    """Resolve physical returns and use only the explicit credit entered on this PO."""
     return_ids = list(dict.fromkeys(payload.purchase_return_ids))
     returns = []
     if return_ids:
@@ -13227,11 +13225,17 @@ async def _resolve_po_purchase_returns(payload: POCreate, allow_po_id: Optional[
         if len(returns) != len(return_ids):
             raise HTTPException(status_code=400, detail="One or more selected purchase returns were not found")
 
+    rows_by_id = {row.id: row for row in payload.purchase_returns if row.id}
+    for return_doc in returns:
+        row = rows_by_id.get(return_doc.get("id"))
+        if row is None or row.return_credit is None:
+            raise HTTPException(status_code=400, detail="Enter the distributor's actual credit amount for each selected return")
+        if row.return_credit < 0:
+            raise HTTPException(status_code=400, detail="Return credit cannot be negative")
+        return_doc["_manual_po_credit"] = _money_float(_to_decimal(row.return_credit))
+
     def normalized(value):
         return str(value or "").strip().casefold()
-
-    def same_number(left, right):
-        return _round_money(_to_decimal(left)) == _round_money(_to_decimal(right))
 
     def matches(row: POReturnCreditRow, item: dict) -> bool:
         if item.get("distributor_id") and item.get("distributor_id") != payload.distributor_id:
@@ -13242,21 +13246,12 @@ async def _resolve_po_purchase_returns(payload: POCreate, allow_po_id: Optional[
             medicine_matches = normalized(item.get("medicine_key")) == normalized(row.medicine_key)
         else:
             medicine_matches = normalized(item.get("medicine_name")) == normalized(row.medicine_name)
-        required = (
+        return (
             medicine_matches
             and normalized(item.get("batch_number")) == normalized(row.batch_number)
-            and same_number(item.get("return_quantity"), row.return_quantity)
-            and same_number(item.get("purchase_rate"), row.purchase_rate)
+            and float(item.get("return_quantity", 0) or 0) == float(row.return_quantity)
+            and (not row.expiry_date or normalized(item.get("expiry_date")) == normalized(row.expiry_date))
         )
-        if not required:
-            return False
-        if item.get("expiry_date") and row.expiry_date and normalized(item.get("expiry_date")) != normalized(row.expiry_date):
-            return False
-        if row.gst_rate is not None and item.get("gst_rate") is not None and not same_number(item.get("gst_rate"), row.gst_rate):
-            return False
-        if row.reason and item.get("reason") and normalized(item.get("reason")) != normalized(row.reason):
-            return False
-        return True
 
     active_return_query = {
         "distributor_id": payload.distributor_id,
@@ -13270,16 +13265,21 @@ async def _resolve_po_purchase_returns(payload: POCreate, allow_po_id: Optional[
 
     known_ids = {item["id"] for item in returns}
     for row in payload.purchase_returns:
+        if row.return_credit is None or row.return_credit < 0:
+            raise HTTPException(status_code=400, detail="Enter a non-negative distributor credit amount for each return")
+        if row.return_quantity <= 0 or not row.medicine_name or not row.batch_number:
+            raise HTTPException(status_code=400, detail="PO return row requires medicine, batch, and quantity")
+
         if row.id:
-            if row.id not in known_ids:
+            selected = next((item for item in returns if item.get("id") == row.id), None)
+            if selected is None:
                 selected = next((item for item in candidates if item.get("id") == row.id), None)
-                if not selected:
+                if selected is None:
                     raise HTTPException(status_code=400, detail="Selected purchase return was not found")
                 returns.append(selected)
                 known_ids.add(row.id)
+            selected["_manual_po_credit"] = _money_float(_to_decimal(row.return_credit))
             continue
-        if row.return_quantity <= 0 or row.purchase_rate <= 0 or not row.medicine_name or not row.batch_number:
-            raise HTTPException(status_code=400, detail="PO return row requires medicine, batch, quantity, and purchase rate")
 
         match = next((
             item for item in candidates
@@ -13289,6 +13289,7 @@ async def _resolve_po_purchase_returns(payload: POCreate, allow_po_id: Optional[
             and matches(row, item)
         ), None)
         if match:
+            match["_manual_po_credit"] = _money_float(_to_decimal(row.return_credit))
             returns.append(match)
             known_ids.add(match["id"])
             continue
@@ -13308,13 +13309,9 @@ async def _resolve_po_purchase_returns(payload: POCreate, allow_po_id: Optional[
             "distributor": payload.distributor_name, "distributor_id": payload.distributor_id,
             "medicine_id": medicine.get("id"), "medicine_key": medicine.get("medicine_key") or row.medicine_key,
             "medicine_name": row.medicine_name, "batch_number": row.batch_number, "expiry_date": row.expiry_date,
-            "return_quantity": row.return_quantity, "purchase_rate": _money_float(_to_decimal(row.purchase_rate)),
-            "discount_percent": _money_float(_to_decimal(row.discount_percent)),
-            "gst_rate": _money_float(_to_decimal(row.gst_rate if row.gst_rate is not None else medicine.get("gst_rate"))),
-            "return_amount": _po_purchase_return_credit(row.model_dump()), "reason": row.reason or "Other", "notes": row.notes,
-            "adjust_distributor_ledger": False, "ledger_adjusted": False, "ledger_transaction_id": None,
-            "settlement_status": "unsettled", "settled_by_po": None, "settled_at": None,
-            "settlement_reference": None, "settled_return_value": 0.0,
+            "return_quantity": row.return_quantity, "reason": row.reason or "Other", "notes": row.notes,
+            "ledger_adjusted": False, "ledger_transaction_id": None, "settlement_status": "unsettled",
+            "settled_by_po": None, "settled_at": None, "settlement_reference": None,
             "created_at": now, "created_by": "PO return credit", "auto_created_from_po_credit": True,
         }
         try:
@@ -13322,6 +13319,7 @@ async def _resolve_po_purchase_returns(payload: POCreate, allow_po_id: Optional[
         except Exception:
             await _set_purchase_return_stock_delta(medicine["id"], -row.return_quantity)
             raise
+        created["_manual_po_credit"] = _money_float(_to_decimal(row.return_credit))
         candidates.append(created)
         returns.append(created)
         known_ids.add(created["id"])
@@ -13330,23 +13328,14 @@ async def _resolve_po_purchase_returns(payload: POCreate, allow_po_id: Optional[
         if item.get("distributor_id") and item.get("distributor_id") != payload.distributor_id:
             raise HTTPException(status_code=400, detail="Purchase return distributor does not match purchase order distributor")
         if item.get("voided_at") or item.get("deleted_at") or item.get("settlement_status") == "deleted":
-            raise HTTPException(status_code=409, detail="Deleted purchase return credit cannot be applied to a purchase order")
+            raise HTTPException(status_code=409, detail="Deleted purchase return cannot be applied to a purchase order")
         assigned_po = item.get("po_adjustment_id")
         if assigned_po and assigned_po != allow_po_id:
-            raise HTTPException(status_code=409, detail="Purchase return credit is already assigned to another purchase order")
-        if item.get("ledger_adjusted") or item.get("adjust_distributor_ledger"):
-            raise HTTPException(status_code=409, detail="Purchase return credit is already reflected in the distributor ledger")
-        if item.get("discount_percent") in (None, ""):
-            return_medicine = await db.medicines.find_one(
-                {"id": item.get("medicine_id")}, {"_id": 0}
-            ) if item.get("medicine_id") else None
-            item["discount_percent"] = (return_medicine or {}).get("discount_percent", 0)
-        item["discount_percent"] = _money_float(_to_decimal(item.get("discount_percent")))
-        item["return_amount"] = _po_purchase_return_credit(item)
-        item["purchase_rate"] = _money_float(_to_decimal(item.get("purchase_rate")))
-        if item.get("gst_rate") is not None:
-            item["gst_rate"] = _money_float(_to_decimal(item.get("gst_rate")))
-    credit = _money_float(sum((_to_decimal(item["return_amount"]) for item in returns), Decimal("0")))
+            raise HTTPException(status_code=409, detail="Purchase return is already assigned to another purchase order")
+        if item.get("ledger_adjusted"):
+            raise HTTPException(status_code=409, detail="Legacy return already adjusted directly in the distributor ledger")
+
+    credit = _money_float(sum((_to_decimal(item.get("_manual_po_credit", 0)) for item in returns), Decimal("0")))
     return returns, credit
 
 
