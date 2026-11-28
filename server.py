@@ -9675,19 +9675,15 @@ def _return_public(return_doc: dict) -> dict:
 
 
 def _normalized_purchase_return_money(return_doc: dict) -> dict:
-    """Expose accounting values consistently without making legacy records unreadable."""
+    """Expose quantity-only return records; never derive historical money values."""
     normalized = dict(return_doc)
-    for field in ("purchase_rate", "gst_rate", "return_amount", "settled_return_value"):
-        if normalized.get(field) is not None:
-            normalized[field] = _money_float(_to_decimal(normalized[field]))
-    if normalized.get("return_amount") is None:
-        normalized["return_amount"] = _purchase_return_credit(normalized)
+    for field in ("purchase_rate", "gst_rate", "return_amount", "total_return_value", "settled_return_value"):
+        normalized.pop(field, None)
     normalized = _ensure_action_aliases(normalized)
     status, adjustment_type, _bucket = _purchase_return_business_status(normalized)
     normalized["status"] = status
     normalized["adjustment_type"] = adjustment_type
     return normalized
-
 
 def _purchase_return_settlement_status(return_doc: dict) -> str:
     if return_doc.get("deleted_at") or return_doc.get("voided_at"):
@@ -9776,49 +9772,24 @@ async def _find_purchase_return_medicine(payload: PurchaseReturnCreate, session=
                 distributor_id
                 and _normalized_stock_match_value(medicine.get("distributor_id")) == distributor_id
             )
-            or (
-                distributor_name
-                and _normalized_stock_match_value(
-                    medicine.get("distributor_name") or medicine.get("distributor")
-                ) == distributor_name
-            )
-        ]
-        if distributor_matches:
-            candidates = distributor_matches
-
-    if payload.expiry_date:
-        expiry = _normalized_stock_expiry(payload.expiry_date)
-        expiry_matches = [
-            medicine for medicine in candidates
-            if _normalized_stock_expiry(medicine.get("expiry_date")) == expiry
-        ]
-        if expiry_matches:
-            candidates = expiry_matches
-
-    medicine = candidates[0] if len(candidates) == 1 else None
-
-    if not medicine:
-        raise HTTPException(
-            status_code=400,
-            detail="Medicine stock lot not found or ambiguous",
-        )
-
-    return medicine
-
-
-
-def _normalize_purchase_return_expiry(value: Optional[str]) -> Optional[str]:
-    if value in (None, ""):
-        return value
-    parsed = parse_expiry_date(value)
-    return parsed.isoformat() if parsed else value
-
-def _purchase_return_ledger_transaction(return_doc: dict) -> dict:
+            ordef _purchase_return_analytics_row(return_doc: dict) -> dict:
+    quantity = _safe_float(return_doc.get("return_quantity"))
+    medicine_name = return_doc.get("medicine_name") or return_doc.get("medicine") or return_doc.get("name") or "Unknown"
+    distributor_name = return_doc.get("distributor_name") or return_doc.get("distributor") or return_doc.get("supplier_name") or "Unknown"
+    status_label = _purchase_return_report_status_label(return_doc)
     return {
-        "id": str(uuid.uuid4()),
-        "distributor_id": return_doc.get("distributor_id"),
-        "type": "purchase_return",
-        "subtype": "Purchase Return / Expiry Return",
+        "medicine_name": medicine_name,
+        "distributor_name": distributor_name,
+        "return_quantity": round_qty(quantity),
+        "return_date": return_doc.get("return_date") or return_doc.get("date") or return_doc.get("created_at"),
+        "status_label": status_label,
+        "medicine": medicine_name,
+        "distributor": distributor_name,
+        "returned_qty": round_qty(quantity),
+        "status": status_label if status_label != "Credit Pending" else "Credit Pending / Recorded Only",
+    }
+
+   "subtype": "Purchase Return / Expiry Return",
         "direction": "credit_adjustment",
         "amount": _money_float(_to_decimal(return_doc["return_amount"])),
         "reference": return_doc["id"],
