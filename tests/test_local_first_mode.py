@@ -65,7 +65,6 @@ async def main():
         batch_number="B1",
         expiry_date="12/30",
         return_quantity=1,
-        purchase_rate=5,
         reason="Damaged",
         adjust_distributor_ledger=True,
     ), USER)
