@@ -8318,48 +8318,6 @@ async def _canonical_distributor_ledger_transactions(
         )
     ]
 
-    # Some older PO records have their return IDs linked in purchase_returns,
-    # but their copied payable/credit fields were not persisted on the PO itself.
-    # Rehydrate that accounting information in memory before creating ledger rows.
-    # This is a read-only projection: it does not modify either collection.
-    if active_pos:
-        try:
-            all_returns = await db.purchase_returns.find({}, {"_id": 0}).to_list(10000)
-        except Exception:
-            all_returns = []
-
-        returns_by_id = {
-            str(item.get("id")): item
-            for item in all_returns
-            if isinstance(item, dict) and item.get("id")
-        }
-        returns_by_po = {}
-        for item in all_returns:
-            if not isinstance(item, dict):
-                continue
-            linked_po_id = str(
-                item.get("po_adjustment_id")
-                or item.get("settled_by_po")
-                or ""
-            ).strip()
-            if (
-                linked_po_id
-                and not item.get("deleted_at")
-                and not item.get("voided_at")
-                and str(item.get("settlement_status") or "").lower() != "deleted"
-            ):
-                returns_by_po.setdefault(linked_po_id, []).append(item)
-
-        for po in active_pos:
-            po_id = str(po.get("id") or po.get("purchase_order_id") or "").strip()
-            if not po_id:
-                continue
-
-            # Legacy PO credit values are not reconstructed from return quantities.
-            # A manually entered credit saved on the PO remains authoritative.
-            if po.get("purchase_return_credit_manual"):
-                continue
-
     po_by_id = {}
 
     for po in active_pos:
@@ -13171,19 +13129,6 @@ def _calculate_purchase_order_totals(payload: POCreate) -> dict:
         "grand_total": _money_float(grand_total_decimal),
         "gst_breakup": gst_breakup,
     }
-
-
-def _purchase_return_credit(item: dict) -> float:
-    return _money_float(
-        _to_decimal(item.get("return_quantity")) * _to_decimal(item.get("purchase_rate"))
-    )
-
-
-def _po_purchase_return_credit(item: dict) -> float:
-    """PO settlement credit uses the same net-of-line-discount rate as the purchase."""
-    percent = min(Decimal("100"), max(Decimal("0"), _to_decimal(item.get("discount_percent"))))
-    gross = _to_decimal(item.get("return_quantity")) * _to_decimal(item.get("purchase_rate"))
-    return _money_float(gross * (Decimal("1") - percent / Decimal("100")))
 
 
 async def _resolve_po_purchase_returns(payload: POCreate, allow_po_id: Optional[str] = None) -> Tuple[List[dict], float]:
