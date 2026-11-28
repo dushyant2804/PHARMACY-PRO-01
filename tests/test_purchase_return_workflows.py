@@ -122,7 +122,7 @@ class PurchaseOrderReturnMergeTests(unittest.IsolatedAsyncioTestCase):
             "notes": "preserve me",
         }
         fake_db = SimpleNamespace(purchase_returns=Collection([existing]), medicines=Collection([]))
-        row = POReturnCreditRow(id="return-1", medicine_name="Qutan 50", batch_number="B1", return_quantity=2, purchase_rate=10)
+        row = POReturnCreditRow(id="return-1", medicine_name="Qutan 50", batch_number="B1", return_quantity=2, return_credit=20)
         with patch("server.db", fake_db), patch("server._set_purchase_return_stock_delta", new=AsyncMock()) as stock_delta:
             returns, credit = await _resolve_po_purchase_returns(self.payload([row]))
             fake_db.purchase_returns.rows[0].update(_po_return_settlement_fields("po-1", "2026-06-13T00:00:00+00:00"))
@@ -160,7 +160,7 @@ class PurchaseOrderReturnMergeTests(unittest.IsolatedAsyncioTestCase):
             "purchase_rate": 10, "ledger_adjusted": True,
         }
         fake_db = SimpleNamespace(purchase_returns=Collection([existing]), medicines=Collection([]))
-        row = POReturnCreditRow(id="return-1", medicine_name="Qutan 50", batch_number="B1", return_quantity=2, purchase_rate=10)
+        row = POReturnCreditRow(id="return-1", medicine_name="Qutan 50", batch_number="B1", return_quantity=2, return_credit=20)
         with patch("server.db", fake_db), patch("server._set_purchase_return_stock_delta", new=AsyncMock()) as stock_delta:
             with self.assertRaises(HTTPException) as caught:
                 await _resolve_po_purchase_returns(self.payload([row]))
