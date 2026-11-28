@@ -106,7 +106,7 @@ class PurchaseOrderReturnMergeTests(unittest.IsolatedAsyncioTestCase):
             "return_quantity": 2, "purchase_rate": 10, "gst_rate": 5, "reason": "Expired",
         }
         fake_db = SimpleNamespace(purchase_returns=Collection([existing]), medicines=Collection([]))
-        row = POReturnCreditRow(medicine_name="Qutan 50", medicine_key="qutan 50::B1", batch_number="B1", expiry_date="12/27", return_quantity=2, purchase_rate=10, gst_rate=5, reason="Expired")
+        row = POReturnCreditRow(medicine_name="Qutan 50", medicine_key="qutan 50::B1", batch_number="B1", expiry_date="12/27", return_quantity=2, return_credit=20, reason="Expired")
         with patch("server.db", fake_db), patch("server._set_purchase_return_stock_delta", new=AsyncMock()) as stock_delta:
             returns, credit = await _resolve_po_purchase_returns(self.payload([row]))
         self.assertEqual([item["id"] for item in returns], ["return-1"])
@@ -122,7 +122,7 @@ class PurchaseOrderReturnMergeTests(unittest.IsolatedAsyncioTestCase):
             "notes": "preserve me",
         }
         fake_db = SimpleNamespace(purchase_returns=Collection([existing]), medicines=Collection([]))
-        row = POReturnCreditRow(id="return-1", medicine_name="Qutan 50", batch_number="B1", return_quantity=2, purchase_rate=10)
+        row = POReturnCreditRow(id="return-1", medicine_name="Qutan 50", batch_number="B1", return_quantity=2, return_credit=20)
         with patch("server.db", fake_db), patch("server._set_purchase_return_stock_delta", new=AsyncMock()) as stock_delta:
             returns, credit = await _resolve_po_purchase_returns(self.payload([row]))
             fake_db.purchase_returns.rows[0].update(_po_return_settlement_fields("po-1", "2026-06-13T00:00:00+00:00"))
@@ -144,7 +144,7 @@ class PurchaseOrderReturnMergeTests(unittest.IsolatedAsyncioTestCase):
         fake_db = SimpleNamespace(purchase_returns=Collection([existing]), medicines=Collection([]))
         row = POReturnCreditRow(
             medicine_name="Qutan 50", batch_number="B1", expiry_date="12/27",
-            return_quantity=2, purchase_rate=10, reason="Expired",
+            return_quantity=2, return_credit=20, reason="Expired",
         )
         with patch("server.db", fake_db), patch("server._set_purchase_return_stock_delta", new=AsyncMock()) as stock_delta:
             returns, credit = await _resolve_po_purchase_returns(self.payload([row]))
@@ -160,7 +160,7 @@ class PurchaseOrderReturnMergeTests(unittest.IsolatedAsyncioTestCase):
             "purchase_rate": 10, "ledger_adjusted": True,
         }
         fake_db = SimpleNamespace(purchase_returns=Collection([existing]), medicines=Collection([]))
-        row = POReturnCreditRow(id="return-1", medicine_name="Qutan 50", batch_number="B1", return_quantity=2, purchase_rate=10)
+        row = POReturnCreditRow(id="return-1", medicine_name="Qutan 50", batch_number="B1", return_quantity=2, return_credit=20)
         with patch("server.db", fake_db), patch("server._set_purchase_return_stock_delta", new=AsyncMock()) as stock_delta:
             with self.assertRaises(HTTPException) as caught:
                 await _resolve_po_purchase_returns(self.payload([row]))
@@ -171,7 +171,7 @@ class PurchaseOrderReturnMergeTests(unittest.IsolatedAsyncioTestCase):
     async def test_inline_po_return_without_match_creates_once_without_ledger(self):
         medicine = {"id": "med-1", "name": "Saltum DS", "batch_no": "B2", "medicine_key": "saltum ds::B2", "gst_rate": 5}
         fake_db = SimpleNamespace(purchase_returns=Collection([]), medicines=Collection([medicine]))
-        row = POReturnCreditRow(medicine_name="Saltum DS", batch_number="B2", expiry_date="11/27", return_quantity=2, purchase_rate=15)
+        row = POReturnCreditRow(medicine_name="Saltum DS", batch_number="B2", expiry_date="11/27", return_quantity=2, return_credit=30)
         with patch("server.db", fake_db), patch("server._set_purchase_return_stock_delta", new=AsyncMock()) as stock_delta:
             returns, credit = await _resolve_po_purchase_returns(self.payload([row]))
         self.assertEqual(len(fake_db.purchase_returns.rows), 1)
@@ -226,16 +226,16 @@ class PurchaseReturnEditDeleteTests(unittest.IsolatedAsyncioTestCase):
         async def fallback_only(operation, fallback):
             return await fallback()
         payload = PurchaseReturnUpdate(
-            return_date="2026-06-02", reason="Damaged", notes="Updated",
-            purchase_rate=12, adjust_distributor_ledger=False,
+            return_date="2026-06-02", reason="Damaged", notes="Updated", return_quantity=1,
         )
         with patch("server.db", self.fake_db), patch("server._run_with_transaction", side_effect=fallback_only):
             updated = await update_purchase_return("return-1", payload, {"id": "user"})
         self.assertEqual(updated["return_date"], "2026-06-02")
         self.assertEqual(updated["reason"], "Damaged")
         self.assertEqual(updated["notes"], "Updated")
-        self.assertEqual(updated["purchase_rate"], 12.0)
-        self.assertEqual(updated["return_amount"], 24.0)
+        self.assertEqual(updated["return_quantity"], 1.0)
+        self.assertNotIn("purchase_rate", updated)
+        self.assertNotIn("return_amount", updated)
 
     async def test_edit_accepts_frontend_display_fields_and_mm_yy_expiry(self):
         async def fallback_only(operation, fallback):
@@ -276,32 +276,25 @@ class PurchaseReturnEditDeleteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.status_code, 409)
         self.assertIn("cannot be edited", caught.exception.detail)
 
-    async def test_edit_ledger_adjusted_return_updates_linked_transaction_without_duplicate(self):
+    async def test_legacy_ledger_adjusted_return_cannot_be_edited(self):
         self.fake_db.purchase_returns.rows[0].update({
             "distributor_id": "dist-1", "distributor": "Old Dist",
             "ledger_adjusted": True, "adjust_distributor_ledger": True,
             "ledger_transaction_id": "txn-1", "settlement_status": "ledger_adjusted",
-            "created_at": "2026-06-01T00:00:00+00:00",
         })
         self.fake_db.distributor_transactions.rows.append({
             "id": "txn-1", "return_id": "return-1", "amount": 20, "distributor_id": "dist-1",
         })
         async def fallback_only(operation, fallback):
             return await fallback()
-        payload = PurchaseReturnUpdate(
-            return_date="2026-06-03", purchase_rate=15, return_quantity=1,
-            distributor="New Dist", distributor_id="dist-2", adjust_distributor_ledger=True,
-        )
+        payload = PurchaseReturnUpdate(return_date="2026-06-03", return_quantity=1, distributor="New Dist", distributor_id="dist-2")
         with patch("server.db", self.fake_db), patch("server._run_with_transaction", side_effect=fallback_only):
-            updated = await update_purchase_return("return-1", payload, {"id": "user"})
-        self.assertEqual(updated["ledger_transaction_id"], "txn-1")
-        self.assertEqual(len(self.fake_db.distributor_transactions.rows), 1)
-        txn = self.fake_db.distributor_transactions.rows[0]
-        self.assertEqual(txn["id"], "txn-1")
-        self.assertEqual(txn["amount"], 15.0)
-        self.assertEqual(txn["distributor_id"], "dist-2")
-        self.assertEqual(txn["transaction_date"], "2026-06-03")
-        self.assertEqual(self.fake_db.medicines.rows[0]["purchase_return_units"], 1)
+            with self.assertRaises(HTTPException) as caught:
+                await update_purchase_return("return-1", payload, {"id": "user"})
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertEqual(self.fake_db.distributor_transactions.rows[0]["amount"], 20)
+        self.assertEqual(self.fake_db.purchase_returns.rows[0]["return_quantity"], 2)
+
 
     async def test_delete_restores_stock_soft_deletes_and_linked_return_is_blocked(self):
         async def fallback_only(operation, fallback):

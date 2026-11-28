@@ -180,7 +180,7 @@ class ReportsIntelligenceTests(unittest.IsolatedAsyncioTestCase):
         )
         with patch("server.db", fake_db):
             result = await dashboard_summary(user={})
-        self.assertEqual(result["purchase_return_summary"], {"return_records": 2, "units_returned": 5.0, "returned_value": 65.0})
+        self.assertEqual(result["purchase_return_summary"], {"return_records": 2, "units_returned": 5.0})
 
     async def test_outstanding_movement_ignores_purchase_orders_when_ledger_purchase_missing(self):
         db = SimpleNamespace(
@@ -205,9 +205,10 @@ class ReportsIntelligenceTests(unittest.IsolatedAsyncioTestCase):
     async def test_purchase_return_summary_uses_hardened_settlement(self):
         db = SimpleNamespace(purchase_returns=Collection([{"return_quantity":2,"purchase_rate":10.125,"ledger_adjusted":True}, {"return_quantity":1,"purchase_rate":5.555}]))
         with patch("server.db", db): result = await purchase_return_report(user={})
-        self.assertEqual(result["returned_quantity"], 3); self.assertEqual(result["total_return_value"], 25.81)
-        self.assertEqual(result["settled_return_value"], 20.25); self.assertEqual(result["unsettled_return_value"], 5.56)
-        self.assertEqual(result["medicine_wise_return_analytics"][0]["return_value"], 20.25)
+        self.assertEqual(result["returned_quantity"], 3)
+        self.assertNotIn("total_return_value", result)
+        self.assertNotIn("settled_return_value", result)
+        self.assertNotIn("return_value", result["medicine_wise_return_analytics"][0])
         self.assertEqual(result["medicine_wise_return_analytics"][0]["status"], "Ledger Adjusted")
         self.assertEqual(result["medicine_wise_return_analytics"][1]["status"], "Credit Pending / Recorded Only")
 
@@ -243,13 +244,9 @@ class ReportsIntelligenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dashboard["sales_total"], 0)
         self.assertEqual(dashboard["patient_alerts"], [])
         self.assertEqual(purchase_returns["returned_quantity"], 3)
-        self.assertEqual(purchase_returns["total_return_value"], 25.81)
         self.assertEqual(purchase_returns["return_count"], 2)
-        self.assertEqual(purchase_returns["summary_buckets"], {
-            "Ledger Adjusted Value": 20.25,
-            "Pending Credit Value": 5.56,
-            "Adjusted in Purchase Value": 0.0,
-        })
+        self.assertNotIn("total_return_value", purchase_returns)
+        self.assertNotIn("summary_buckets", purchase_returns)
         for payload in (dashboard, purchase_returns):
             assert_no_invalid_numbers(self, payload)
             assert_no_overlay_state(self, payload)
@@ -487,10 +484,7 @@ class PurchaseReturnBusinessStatusReportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["return_count"], 3)
         statuses = {row["medicine"]: row["status"] for row in result["medicine_wise_return_analytics"]}
         self.assertEqual(statuses, {"A": "Ledger Adjusted", "B": "Credit Pending / Recorded Only", "C": "Adjusted in Purchase"})
-        self.assertEqual(result["summary_buckets"], {
-            "Ledger Adjusted Value": 20.0,
-            "Pending Credit Value": 5.0,
-            "Adjusted in Purchase Value": 21.0,
-        })
+        status_counts = {row["name"]: row["count"] for row in result["ledger_adjusted_status"]}
+        self.assertEqual(status_counts, {"Ledger Adjusted": 1, "Credit Pending": 1, "Adjusted in Purchase": 1})
         self.assertEqual({row["id"] for row in result["purchase_returns"]}, {"ledger", "pending", "po"})
         self.assertEqual(next(row for row in result["purchase_returns"] if row["id"] == "po")["status"], "Adjusted in Purchase")

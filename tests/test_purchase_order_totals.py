@@ -4,7 +4,7 @@ import unittest
 os.environ.setdefault("MONGO_URL", "mongodb://localhost:27017")
 os.environ.setdefault("DB_NAME", "test_pharmacy")
 
-from server import POCreate, POItem, _calculate_purchase_order_totals, _purchase_return_credit, _round_ledger_money
+from server import POCreate, POItem, _calculate_purchase_order_totals, _round_ledger_money
 
 
 class PurchaseOrderTotalsTest(unittest.TestCase):
@@ -23,7 +23,6 @@ class PurchaseOrderTotalsTest(unittest.TestCase):
         self.assertEqual(totals["sub_total"], 10.01)
         self.assertEqual(totals["scheme_discount"], 0.01)
         self.assertEqual(totals["cash_discount"], 0.0)
-        self.assertEqual(_purchase_return_credit({"return_quantity": 1, "purchase_rate": 2.675}), 2.68)
         self.assertEqual(_round_ledger_money(2.675), 2.68)
 
     def test_discount_is_distributed_by_gst_slab_before_tax(self):

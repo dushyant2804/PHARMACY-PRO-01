@@ -1855,10 +1855,8 @@ class PurchaseReturnCreate(BaseModel):
     batch_number: str
     expiry_date: str
     return_quantity: float
-    purchase_rate: float
     reason: Literal["Expired", "Damaged", "Wrong Item", "Other"]
     notes: str = ""
-    adjust_distributor_ledger: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -1873,7 +1871,6 @@ class PurchaseReturnCreate(BaseModel):
             "batch_number": ("batch", "batch_no"),
             "expiry_date": ("expiry",),
             "return_quantity": ("quantity",),
-            "purchase_rate": ("rate",),
         }
 
         for field_name, aliases in alias_fields.items():
@@ -1961,13 +1958,6 @@ class PurchaseReturnCreate(BaseModel):
             raise ValueError("return_quantity must be greater than zero")
         return value
 
-    @field_validator("purchase_rate")
-    @classmethod
-    def require_positive_purchase_rate(cls, value):
-        if value <= 0:
-            raise ValueError("purchase_rate must be greater than zero")
-        return value
-
 
 PURCHASE_RETURN_UPDATE_DISPLAY_FIELDS = {
     "id",
@@ -2007,12 +1997,10 @@ class PurchaseReturnUpdate(BaseModel):
     return_date: Optional[str] = None
     reason: Optional[Literal["Expired", "Damaged", "Wrong Item", "Other"]] = None
     return_quantity: Optional[float] = None
-    purchase_rate: Optional[float] = None
     expiry_date: Optional[str] = None
     notes: Optional[str] = None
     distributor: Optional[str] = None
     distributor_id: Optional[str] = None
-    adjust_distributor_ledger: Optional[bool] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -2029,7 +2017,6 @@ class PurchaseReturnUpdate(BaseModel):
             "batch_number": ("batch", "batch_no", "batch_label"),
             "expiry_date": ("expiry",),
             "return_quantity": ("quantity",),
-            "purchase_rate": ("rate",),
         }
         for field_name, aliases in alias_fields.items():
             if normalized.get(field_name) not in (None, ""):
@@ -2071,13 +2058,6 @@ class PurchaseReturnUpdate(BaseModel):
     def validate_return_quantity(cls, value):
         if value is not None and value <= 0:
             raise ValueError("return_quantity must be greater than zero")
-        return value
-
-    @field_validator("purchase_rate")
-    @classmethod
-    def validate_purchase_rate(cls, value):
-        if value is not None and value <= 0:
-            raise ValueError("purchase_rate must be greater than zero")
         return value
 
     @field_validator("notes", mode="before")
@@ -8338,77 +8318,6 @@ async def _canonical_distributor_ledger_transactions(
         )
     ]
 
-    # Some older PO records have their return IDs linked in purchase_returns,
-    # but their copied payable/credit fields were not persisted on the PO itself.
-    # Rehydrate that accounting information in memory before creating ledger rows.
-    # This is a read-only projection: it does not modify either collection.
-    if active_pos:
-        try:
-            all_returns = await db.purchase_returns.find({}, {"_id": 0}).to_list(10000)
-        except Exception:
-            all_returns = []
-
-        returns_by_id = {
-            str(item.get("id")): item
-            for item in all_returns
-            if isinstance(item, dict) and item.get("id")
-        }
-        returns_by_po = {}
-        for item in all_returns:
-            if not isinstance(item, dict):
-                continue
-            linked_po_id = str(
-                item.get("po_adjustment_id")
-                or item.get("settled_by_po")
-                or ""
-            ).strip()
-            if (
-                linked_po_id
-                and not item.get("deleted_at")
-                and not item.get("voided_at")
-                and str(item.get("settlement_status") or "").lower() != "deleted"
-            ):
-                returns_by_po.setdefault(linked_po_id, []).append(item)
-
-        for po in active_pos:
-            po_id = str(po.get("id") or po.get("purchase_order_id") or "").strip()
-            if not po_id:
-                continue
-
-            saved_credit = max(
-                _to_decimal(po.get("purchase_return_credit")),
-                _to_decimal(po.get("purchase_return_adjustment")),
-            )
-            if saved_credit > 0:
-                continue
-
-            linked_returns = list(returns_by_po.get(po_id, []))
-            for return_id in (po.get("purchase_return_ids") or []):
-                item = returns_by_id.get(str(return_id))
-                if (
-                    item
-                    and item not in linked_returns
-                    and not item.get("deleted_at")
-                    and not item.get("voided_at")
-                    and str(item.get("settlement_status") or "").lower() != "deleted"
-                ):
-                    linked_returns.append(item)
-
-            if linked_returns:
-                credit = _money_float(sum(
-                    (_to_decimal(_purchase_return_credit(item)) for item in linked_returns),
-                    Decimal("0"),
-                ))
-                if credit > 0:
-                    po["purchase_return_credit"] = credit
-                    po["purchase_return_adjustment"] = credit
-                    gross = _to_decimal(
-                        po.get("grand_total", po.get("total", po.get("amount", 0)))
-                    )
-                    adjusted = _money_float(max(Decimal("0"), gross - _to_decimal(credit)))
-                    po["final_payable_total"] = adjusted
-                    po["subtotal_after_purchase_return"] = adjusted
-
     po_by_id = {}
 
     for po in active_pos:
@@ -9695,19 +9604,15 @@ def _return_public(return_doc: dict) -> dict:
 
 
 def _normalized_purchase_return_money(return_doc: dict) -> dict:
-    """Expose accounting values consistently without making legacy records unreadable."""
+    """Expose quantity-only return records; never derive financial values."""
     normalized = dict(return_doc)
-    for field in ("purchase_rate", "gst_rate", "return_amount", "settled_return_value"):
-        if normalized.get(field) is not None:
-            normalized[field] = _money_float(_to_decimal(normalized[field]))
-    if normalized.get("return_amount") is None:
-        normalized["return_amount"] = _purchase_return_credit(normalized)
+    for field in ("purchase_rate", "gst_rate", "return_amount", "total_return_value", "settled_return_value"):
+        normalized.pop(field, None)
     normalized = _ensure_action_aliases(normalized)
     status, adjustment_type, _bucket = _purchase_return_business_status(normalized)
     normalized["status"] = status
     normalized["adjustment_type"] = adjustment_type
     return normalized
-
 
 def _purchase_return_settlement_status(return_doc: dict) -> str:
     if return_doc.get("deleted_at") or return_doc.get("voided_at"):
@@ -9749,42 +9654,33 @@ def _purchase_return_report_status_label(return_doc: dict) -> str:
 
 def _purchase_return_analytics_row(return_doc: dict) -> dict:
     quantity = _safe_float(return_doc.get("return_quantity"))
-    purchase_rate = _safe_float(return_doc.get("purchase_rate"))
     medicine_name = return_doc.get("medicine_name") or return_doc.get("medicine") or return_doc.get("name") or "Unknown"
     distributor_name = return_doc.get("distributor_name") or return_doc.get("distributor") or return_doc.get("supplier_name") or "Unknown"
-    return_value = _money_float(_to_decimal(quantity) * _to_decimal(purchase_rate))
     status_label = _purchase_return_report_status_label(return_doc)
     return {
         "medicine_name": medicine_name,
         "distributor_name": distributor_name,
         "return_quantity": round_qty(quantity),
-        "purchase_rate": _money_float(_to_decimal(purchase_rate)),
-        "return_value": return_value,
         "return_date": return_doc.get("return_date") or return_doc.get("date") or return_doc.get("created_at"),
         "status_label": status_label,
-        # Backward-compatible aliases for existing report consumers.
         "medicine": medicine_name,
         "distributor": distributor_name,
         "returned_qty": round_qty(quantity),
         "status": status_label if status_label != "Credit Pending" else "Credit Pending / Recorded Only",
     }
 
+
 async def _find_purchase_return_medicine(payload: PurchaseReturnCreate, session=None) -> dict:
     batch_filter = {"batch_no": payload.batch_number}
-    lookup_filters = [
-        {**batch_filter, "name": payload.medicine_name},
-    ]
+    lookup_filters = [{**batch_filter, "name": payload.medicine_name}]
 
     if payload.medicine_key:
         lookup_filters.append({**batch_filter, "medicine_key": payload.medicine_key})
-
     if payload.medicine_id:
         lookup_filters.append({"id": payload.medicine_id})
 
     candidates = await db.medicines.find(
-        {"$or": lookup_filters},
-        {"_id": 0},
-        session=session,
+        {"$or": lookup_filters}, {"_id": 0}, session=session,
     ).to_list(10000)
 
     distributor_id = _normalized_stock_match_value(payload.distributor_id or payload.distributor)
@@ -9795,12 +9691,9 @@ async def _find_purchase_return_medicine(payload: PurchaseReturnCreate, session=
             if (
                 distributor_id
                 and _normalized_stock_match_value(medicine.get("distributor_id")) == distributor_id
-            )
-            or (
+            ) or (
                 distributor_name
-                and _normalized_stock_match_value(
-                    medicine.get("distributor_name") or medicine.get("distributor")
-                ) == distributor_name
+                and _normalized_stock_match_value(medicine.get("distributor_name") or medicine.get("distributor")) == distributor_name
             )
         ]
         if distributor_matches:
@@ -9815,24 +9708,10 @@ async def _find_purchase_return_medicine(payload: PurchaseReturnCreate, session=
         if expiry_matches:
             candidates = expiry_matches
 
-    if payload.purchase_rate not in (None, ""):
-        rate_matches = [
-            medicine for medicine in candidates
-            if _round_money(_to_decimal(medicine.get("purchase_price"))) == _round_money(_to_decimal(payload.purchase_rate))
-        ]
-        if rate_matches:
-            candidates = rate_matches
-
     medicine = candidates[0] if len(candidates) == 1 else None
-
     if not medicine:
-        raise HTTPException(
-            status_code=400,
-            detail="Medicine stock lot not found or ambiguous",
-        )
-
+        raise HTTPException(status_code=400, detail="Medicine stock lot not found or ambiguous")
     return medicine
-
 
 
 def _normalize_purchase_return_expiry(value: Optional[str]) -> Optional[str]:
@@ -9840,27 +9719,6 @@ def _normalize_purchase_return_expiry(value: Optional[str]) -> Optional[str]:
         return value
     parsed = parse_expiry_date(value)
     return parsed.isoformat() if parsed else value
-
-def _purchase_return_ledger_transaction(return_doc: dict) -> dict:
-    return {
-        "id": str(uuid.uuid4()),
-        "distributor_id": return_doc.get("distributor_id"),
-        "type": "purchase_return",
-        "subtype": "Purchase Return / Expiry Return",
-        "direction": "credit_adjustment",
-        "amount": _money_float(_to_decimal(return_doc["return_amount"])),
-        "reference": return_doc["id"],
-        "return_id": return_doc["id"],
-        "notes": (
-            f"{return_doc.get('medicine_name', '')}, "
-            f"Batch {return_doc.get('batch_number', '')}, "
-            f"Qty {return_doc.get('return_quantity', 0)}, "
-            f"Reason: {return_doc.get('reason', '')}"
-        ),
-        "created_at": return_doc.get("return_date") or return_doc.get("created_at"),
-        "transaction_date": return_doc.get("return_date") or return_doc.get("created_at"),
-        "date": return_doc.get("return_date") or return_doc.get("created_at"),
-    }
 
 
 def _normalized_stock_match_value(value) -> str:
@@ -10228,10 +10086,6 @@ async def create_purchase_return(
         else payload.distributor
     )
 
-    return_amount = _purchase_return_credit({
-        "return_quantity": payload.return_quantity,
-        "purchase_rate": payload.purchase_rate,
-    })
     now = datetime.now(timezone.utc).isoformat()
 
     purchase_return = {
@@ -10245,33 +10099,17 @@ async def create_purchase_return(
         "batch_number": payload.batch_number,
         "expiry_date": payload.expiry_date,
         "return_quantity": payload.return_quantity,
-        "purchase_rate": _money_float(_to_decimal(payload.purchase_rate)),
-        "discount_percent": _money_float(_to_decimal(medicine.get("discount_percent", 0))),
-        "gst_rate": _money_float(_to_decimal(medicine.get("gst_rate"))),
-        "return_amount": return_amount,
         "reason": payload.reason,
         "notes": payload.notes,
-        "adjust_distributor_ledger": payload.adjust_distributor_ledger,
-        "ledger_adjusted": payload.adjust_distributor_ledger,
+        "ledger_adjusted": False,
         "ledger_transaction_id": None,
-        "settlement_status": "ledger_adjusted" if payload.adjust_distributor_ledger else "unsettled",
+        "settlement_status": "unsettled",
         "settled_by_po": None,
-        "settled_at": now if payload.adjust_distributor_ledger else None,
+        "settled_at": None,
         "settlement_reference": None,
-        "settled_return_value": return_amount if payload.adjust_distributor_ledger else 0.0,
         "created_at": now,
         "created_by": user.get("name", ""),
     }
-
-    ledger_txn = None
-    if payload.adjust_distributor_ledger:
-        if not distributor_id:
-            raise HTTPException(
-                status_code=400,
-                detail="Distributor ledger adjustment requires a matched distributor",
-            )
-        ledger_txn = _purchase_return_ledger_transaction(purchase_return)
-        purchase_return["ledger_transaction_id"] = ledger_txn["id"]
 
     async def write_records(session=None):
         current_medicine = await _find_purchase_return_medicine(payload, session=session)
@@ -10281,8 +10119,6 @@ async def create_purchase_return(
             session=session,
         )
         await db.purchase_returns.insert_one(purchase_return, session=session)
-        if ledger_txn:
-            await db.distributor_transactions.insert_one(ledger_txn, session=session)
         return _return_public(purchase_return)
 
     async def transaction_operation(session):
@@ -10298,8 +10134,6 @@ async def create_purchase_return(
             )
             stock_deducted = True
             await db.purchase_returns.insert_one(purchase_return)
-            if ledger_txn:
-                await db.distributor_transactions.insert_one(ledger_txn)
         except Exception:
             if stock_deducted:
                 await _set_rounded_stock_delta(
@@ -10335,30 +10169,6 @@ async def _restore_purchase_return_stock_if_present(medicine_id: Optional[str], 
     return bool(result and result.modified_count == 1)
 
 
-async def _sync_purchase_return_ledger(old: dict, updated: dict, session=None):
-    existing_id = old.get("ledger_transaction_id")
-    should_adjust = bool(updated.get("adjust_distributor_ledger"))
-    if should_adjust and not updated.get("distributor_id"):
-        raise HTTPException(status_code=400, detail="Distributor ledger adjustment requires a matched distributor")
-
-    if not should_adjust:
-        if existing_id:
-            await db.distributor_transactions.delete_one({"id": existing_id, "return_id": old["id"]}, session=session)
-        return None
-
-    transaction = _purchase_return_ledger_transaction(updated)
-    if existing_id:
-        transaction["id"] = existing_id
-        result = await db.distributor_transactions.update_one(
-            {"id": existing_id, "return_id": old["id"]},
-            {"$set": transaction},
-            session=session,
-        )
-        if not result or (getattr(result, "matched_count", result.modified_count) != 1 and result.modified_count != 1):
-            await db.distributor_transactions.insert_one(transaction, session=session)
-        return existing_id
-    await db.distributor_transactions.insert_one(transaction, session=session)
-    return transaction["id"]
 
 
 @api_router.patch("/purchase-returns/{return_id}")
@@ -10376,6 +10186,8 @@ async def update_purchase_return(
         raise HTTPException(status_code=409, detail="Deleted purchase returns cannot be edited")
     if status == "settled_by_po":
         raise HTTPException(status_code=409, detail="Purchase return is settled in a purchase order and cannot be edited")
+    if current.get("ledger_adjusted") or current.get("adjust_distributor_ledger") or current.get("ledger_transaction_id"):
+        raise HTTPException(status_code=409, detail="Legacy ledger-adjusted returns cannot be edited; enter any new credit manually in a Purchase Order")
 
     changes = payload.model_dump(exclude_unset=True)
     if not changes:
@@ -10383,21 +10195,13 @@ async def update_purchase_return(
     if "expiry_date" in changes:
         changes["expiry_date"] = _normalize_purchase_return_expiry(changes["expiry_date"])
     updated = {**current, **changes}
-    updated["ledger_adjusted"] = bool(updated.get("adjust_distributor_ledger"))
-    updated["purchase_rate"] = _money_float(_to_decimal(updated["purchase_rate"]))
-    if updated.get("gst_rate") is not None:
-        updated["gst_rate"] = _money_float(_to_decimal(updated["gst_rate"]))
-    updated["return_amount"] = _purchase_return_credit(updated)
-    updated["settlement_status"] = "ledger_adjusted" if updated["ledger_adjusted"] else "unsettled"
-    updated["settled_return_value"] = updated["return_amount"] if updated["ledger_adjusted"] else 0.0
+    # New return records are quantity-only. Preserve any legacy ledger fields, but do not recalculate them.
     updated["updated_at"] = datetime.now(timezone.utc).isoformat()
     delta = float(updated["return_quantity"]) - float(current.get("return_quantity", 0) or 0)
 
     async def write(session=None):
         if delta:
             await _set_purchase_return_stock_delta(current["medicine_id"], delta, session=session)
-        ledger_id = await _sync_purchase_return_ledger(current, updated, session=session)
-        updated["ledger_transaction_id"] = ledger_id
         result = await db.purchase_returns.update_one(
             {"id": return_id, "$or": [{"po_adjustment_id": {"$exists": False}}, {"po_adjustment_id": None}]},
             {"$set": {key: value for key, value in updated.items() if key != "_id"}},
@@ -10544,44 +10348,27 @@ async def purchase_return_report(
     returns = await db.purchase_returns.find(query, {"_id": 0}).to_list(10000)
     returns = [item for item in returns if _purchase_return_settlement_status(item) != "deleted"]
 
-    by_distributor = defaultdict(lambda: {"quantity": 0.0, "value": 0.0, "count": 0})
-    by_medicine = defaultdict(lambda: {"quantity": 0.0, "value": 0.0, "count": 0})
-    by_reason = defaultdict(lambda: {"quantity": 0.0, "value": 0.0, "count": 0})
-    by_ledger_status = defaultdict(lambda: {"quantity": 0.0, "value": 0.0, "count": 0})
+    by_distributor = defaultdict(lambda: {"quantity": 0.0, "count": 0})
+    by_medicine = defaultdict(lambda: {"quantity": 0.0, "count": 0})
+    by_reason = defaultdict(lambda: {"quantity": 0.0, "count": 0})
+    by_ledger_status = defaultdict(lambda: {"quantity": 0.0, "count": 0})
     analytics_rows = []
 
     total_quantity = 0.0
-    total_value = 0.0
-    settled_value = 0.0
-    ledger_adjusted_value = 0.0
-    pending_credit_value = 0.0
-    adjusted_in_purchase_value = 0.0
 
-    def add_summary(bucket: dict, key: str, quantity: float, value: float):
+    def add_summary(bucket: dict, key: str, quantity: float):
         bucket[key]["quantity"] += quantity
-        bucket[key]["value"] += value
         bucket[key]["count"] += 1
 
     for item in returns:
         quantity = _safe_float(item.get("return_quantity"))
-        value = _money_float(_to_decimal(quantity) * _to_decimal(_safe_float(item.get("purchase_rate"))))
         total_quantity += quantity
-        total_value += value
         analytics_row = _purchase_return_analytics_row(item)
         status_label = analytics_row["status_label"]
-        if status_label in {"Ledger Adjusted", "Adjusted in Purchase"}:
-            settled_value += value
-        if status_label == "Ledger Adjusted":
-            ledger_adjusted_value += value
-        elif status_label == "Adjusted in Purchase":
-            adjusted_in_purchase_value += value
-        elif status_label == "Credit Pending":
-            pending_credit_value += value
-
-        add_summary(by_distributor, analytics_row["distributor_name"], quantity, value)
-        add_summary(by_medicine, analytics_row["medicine_name"], quantity, value)
-        add_summary(by_reason, item.get("reason") or "Unknown", quantity, value)
-        add_summary(by_ledger_status, status_label, quantity, value)
+        add_summary(by_distributor, analytics_row["distributor_name"], quantity)
+        add_summary(by_medicine, analytics_row["medicine_name"], quantity)
+        add_summary(by_reason, item.get("reason") or "Unknown", quantity)
+        add_summary(by_ledger_status, status_label, quantity)
         analytics_rows.append(analytics_row)
 
     def finalize_summary(bucket: dict) -> List[dict]:
@@ -10590,7 +10377,6 @@ async def purchase_return_report(
             output.append({
                 "name": key,
                 "quantity": round(values["quantity"], 2),
-                "value": round(values["value"], 2),
                 "count": values["count"],
             })
         output.sort(key=lambda row: str(row["name"]).lower())
@@ -10601,17 +10387,6 @@ async def purchase_return_report(
         "end": end,
         "total_returned_quantity": round_qty(total_quantity),
         "returned_quantity": round_qty(total_quantity),
-        "total_return_value": round(total_value, 2),
-        "ledger_adjusted_value": _money_float(_to_decimal(ledger_adjusted_value)),
-        "pending_credit_value": _money_float(_to_decimal(pending_credit_value)),
-        "adjusted_in_purchase_value": _money_float(_to_decimal(adjusted_in_purchase_value)),
-        "summary_buckets": {
-            "Ledger Adjusted Value": _money_float(_to_decimal(ledger_adjusted_value)),
-            "Pending Credit Value": _money_float(_to_decimal(pending_credit_value)),
-            "Adjusted in Purchase Value": _money_float(_to_decimal(adjusted_in_purchase_value)),
-        },
-        "settled_return_value": _money_float(_to_decimal(settled_value)),
-        "unsettled_return_value": _money_float(_to_decimal(total_value) - _to_decimal(settled_value)),
         "return_count": len(returns),
         "returns": [_normalized_purchase_return_money(item) for item in returns],
         "purchase_returns": [_normalized_purchase_return_money(item) for item in returns],
@@ -11056,7 +10831,7 @@ async def add_customer_sale(
 
 async def _dashboard_purchase_return_summary(start: Optional[str] = None, end: Optional[str] = None) -> dict:
     """Return compact dashboard purchase-return totals with count always present."""
-    summary = {"return_records": 0, "units_returned": 0, "returned_value": 0}
+    summary = {"return_records": 0, "units_returned": 0}
     if not hasattr(db, "purchase_returns"):
         return summary
 
@@ -11066,17 +10841,12 @@ async def _dashboard_purchase_return_summary(start: Optional[str] = None, end: O
         if _purchase_return_settlement_status(item) == "deleted":
             continue
         quantity = _safe_float(item.get("return_quantity"))
-        value = _safe_float(item.get("total_value"), None)
-        if value is None:
-            value = _money_float(_to_decimal(quantity) * _to_decimal(_safe_float(item.get("purchase_rate"))))
         summary["return_records"] += 1
         summary["units_returned"] += quantity
-        summary["returned_value"] += value
 
     return {
         "return_records": int(summary["return_records"]),
         "units_returned": round_qty(summary["units_returned"]),
-        "returned_value": _round_ledger_money(summary["returned_value"]),
     }
 
 
@@ -13176,9 +12946,7 @@ class POReturnCreditRow(BaseModel):
     batch_number: str = ""
     expiry_date: str = ""
     return_quantity: float = 0
-    purchase_rate: float = 0
-    discount_percent: Optional[float] = None
-    gst_rate: Optional[float] = None
+    return_credit: Optional[float] = None
     reason: Optional[str] = None
     notes: str = ""
 
@@ -13191,7 +12959,7 @@ class POReturnCreditRow(BaseModel):
         for field, aliases in {
             "medicine_name": ("name",), "batch_number": ("batch", "batch_no"),
             "expiry_date": ("expiry",), "return_quantity": ("quantity",),
-            "purchase_rate": ("rate", "purchase_price"), "gst_rate": ("gst",),
+            "return_credit": ("credit_amount", "manual_credit", "credit"),
         }.items():
             if result.get(field) in (None, ""):
                 for alias in aliases:
@@ -13199,7 +12967,6 @@ class POReturnCreditRow(BaseModel):
                         result[field] = result[alias]
                         break
         return result
-
 
 class POCreate(BaseModel):
     distributor_id: str
@@ -13332,21 +13099,8 @@ def _calculate_purchase_order_totals(payload: POCreate) -> dict:
     }
 
 
-def _purchase_return_credit(item: dict) -> float:
-    return _money_float(
-        _to_decimal(item.get("return_quantity")) * _to_decimal(item.get("purchase_rate"))
-    )
-
-
-def _po_purchase_return_credit(item: dict) -> float:
-    """PO settlement credit uses the same net-of-line-discount rate as the purchase."""
-    percent = min(Decimal("100"), max(Decimal("0"), _to_decimal(item.get("discount_percent"))))
-    gross = _to_decimal(item.get("return_quantity")) * _to_decimal(item.get("purchase_rate"))
-    return _money_float(gross * (Decimal("1") - percent / Decimal("100")))
-
-
 async def _resolve_po_purchase_returns(payload: POCreate, allow_po_id: Optional[str] = None) -> Tuple[List[dict], float]:
-    """Resolve selected IDs and inline PO credit rows to one physical return each."""
+    """Resolve returns, but use only the credit amount explicitly entered on this PO."""
     return_ids = list(dict.fromkeys(payload.purchase_return_ids))
     returns = []
     if return_ids:
@@ -13354,11 +13108,15 @@ async def _resolve_po_purchase_returns(payload: POCreate, allow_po_id: Optional[
         if len(returns) != len(return_ids):
             raise HTTPException(status_code=400, detail="One or more selected purchase returns were not found")
 
+    rows_by_id = {row.id: row for row in payload.purchase_returns if row.id}
+    for return_doc in returns:
+        row = rows_by_id.get(return_doc.get("id"))
+        if row is None or row.return_credit is None or row.return_credit < 0:
+            raise HTTPException(status_code=400, detail="Enter a non-negative actual credit amount for each selected return")
+        return_doc["_manual_po_credit"] = _money_float(_to_decimal(row.return_credit))
+
     def normalized(value):
         return str(value or "").strip().casefold()
-
-    def same_number(left, right):
-        return _round_money(_to_decimal(left)) == _round_money(_to_decimal(right))
 
     def matches(row: POReturnCreditRow, item: dict) -> bool:
         if item.get("distributor_id") and item.get("distributor_id") != payload.distributor_id:
@@ -13369,21 +13127,12 @@ async def _resolve_po_purchase_returns(payload: POCreate, allow_po_id: Optional[
             medicine_matches = normalized(item.get("medicine_key")) == normalized(row.medicine_key)
         else:
             medicine_matches = normalized(item.get("medicine_name")) == normalized(row.medicine_name)
-        required = (
+        return (
             medicine_matches
             and normalized(item.get("batch_number")) == normalized(row.batch_number)
-            and same_number(item.get("return_quantity"), row.return_quantity)
-            and same_number(item.get("purchase_rate"), row.purchase_rate)
+            and float(item.get("return_quantity", 0) or 0) == float(row.return_quantity)
+            and (not row.expiry_date or normalized(item.get("expiry_date")) == normalized(row.expiry_date))
         )
-        if not required:
-            return False
-        if item.get("expiry_date") and row.expiry_date and normalized(item.get("expiry_date")) != normalized(row.expiry_date):
-            return False
-        if row.gst_rate is not None and item.get("gst_rate") is not None and not same_number(item.get("gst_rate"), row.gst_rate):
-            return False
-        if row.reason and item.get("reason") and normalized(item.get("reason")) != normalized(row.reason):
-            return False
-        return True
 
     active_return_query = {
         "distributor_id": payload.distributor_id,
@@ -13391,22 +13140,25 @@ async def _resolve_po_purchase_returns(payload: POCreate, allow_po_id: Optional[
         "deleted_at": {"$exists": False},
         "settlement_status": {"$ne": "deleted"},
     }
-    candidates = await db.purchase_returns.find(
-        active_return_query, {"_id": 0}
-    ).to_list(10000) if payload.purchase_returns else []
-
+    candidates = await db.purchase_returns.find(active_return_query, {"_id": 0}).to_list(10000) if payload.purchase_returns else []
     known_ids = {item["id"] for item in returns}
+
     for row in payload.purchase_returns:
+        if row.return_credit is None or row.return_credit < 0:
+            raise HTTPException(status_code=400, detail="Enter a non-negative actual credit amount for each return")
+        if row.return_quantity <= 0 or not row.medicine_name or not row.batch_number:
+            raise HTTPException(status_code=400, detail="PO return row requires medicine, batch, and quantity")
+
         if row.id:
-            if row.id not in known_ids:
+            selected = next((item for item in returns if item.get("id") == row.id), None)
+            if selected is None:
                 selected = next((item for item in candidates if item.get("id") == row.id), None)
-                if not selected:
+                if selected is None:
                     raise HTTPException(status_code=400, detail="Selected purchase return was not found")
                 returns.append(selected)
                 known_ids.add(row.id)
+            selected["_manual_po_credit"] = _money_float(_to_decimal(row.return_credit))
             continue
-        if row.return_quantity <= 0 or row.purchase_rate <= 0 or not row.medicine_name or not row.batch_number:
-            raise HTTPException(status_code=400, detail="PO return row requires medicine, batch, quantity, and purchase rate")
 
         match = next((
             item for item in candidates
@@ -13416,6 +13168,7 @@ async def _resolve_po_purchase_returns(payload: POCreate, allow_po_id: Optional[
             and matches(row, item)
         ), None)
         if match:
+            match["_manual_po_credit"] = _money_float(_to_decimal(row.return_credit))
             returns.append(match)
             known_ids.add(match["id"])
             continue
@@ -13435,13 +13188,9 @@ async def _resolve_po_purchase_returns(payload: POCreate, allow_po_id: Optional[
             "distributor": payload.distributor_name, "distributor_id": payload.distributor_id,
             "medicine_id": medicine.get("id"), "medicine_key": medicine.get("medicine_key") or row.medicine_key,
             "medicine_name": row.medicine_name, "batch_number": row.batch_number, "expiry_date": row.expiry_date,
-            "return_quantity": row.return_quantity, "purchase_rate": _money_float(_to_decimal(row.purchase_rate)),
-            "discount_percent": _money_float(_to_decimal(row.discount_percent)),
-            "gst_rate": _money_float(_to_decimal(row.gst_rate if row.gst_rate is not None else medicine.get("gst_rate"))),
-            "return_amount": _po_purchase_return_credit(row.model_dump()), "reason": row.reason or "Other", "notes": row.notes,
-            "adjust_distributor_ledger": False, "ledger_adjusted": False, "ledger_transaction_id": None,
-            "settlement_status": "unsettled", "settled_by_po": None, "settled_at": None,
-            "settlement_reference": None, "settled_return_value": 0.0,
+            "return_quantity": row.return_quantity, "reason": row.reason or "Other", "notes": row.notes,
+            "ledger_adjusted": False, "ledger_transaction_id": None, "settlement_status": "unsettled",
+            "settled_by_po": None, "settled_at": None, "settlement_reference": None,
             "created_at": now, "created_by": "PO return credit", "auto_created_from_po_credit": True,
         }
         try:
@@ -13449,6 +13198,7 @@ async def _resolve_po_purchase_returns(payload: POCreate, allow_po_id: Optional[
         except Exception:
             await _set_purchase_return_stock_delta(medicine["id"], -row.return_quantity)
             raise
+        created["_manual_po_credit"] = _money_float(_to_decimal(row.return_credit))
         candidates.append(created)
         returns.append(created)
         known_ids.add(created["id"])
@@ -13457,41 +13207,27 @@ async def _resolve_po_purchase_returns(payload: POCreate, allow_po_id: Optional[
         if item.get("distributor_id") and item.get("distributor_id") != payload.distributor_id:
             raise HTTPException(status_code=400, detail="Purchase return distributor does not match purchase order distributor")
         if item.get("voided_at") or item.get("deleted_at") or item.get("settlement_status") == "deleted":
-            raise HTTPException(status_code=409, detail="Deleted purchase return credit cannot be applied to a purchase order")
+            raise HTTPException(status_code=409, detail="Deleted purchase return cannot be applied to a purchase order")
         assigned_po = item.get("po_adjustment_id")
         if assigned_po and assigned_po != allow_po_id:
-            raise HTTPException(status_code=409, detail="Purchase return credit is already assigned to another purchase order")
-        if item.get("ledger_adjusted") or item.get("adjust_distributor_ledger"):
-            raise HTTPException(status_code=409, detail="Purchase return credit is already reflected in the distributor ledger")
-        if item.get("discount_percent") in (None, ""):
-            return_medicine = await db.medicines.find_one(
-                {"id": item.get("medicine_id")}, {"_id": 0}
-            ) if item.get("medicine_id") else None
-            item["discount_percent"] = (return_medicine or {}).get("discount_percent", 0)
-        item["discount_percent"] = _money_float(_to_decimal(item.get("discount_percent")))
-        item["return_amount"] = _po_purchase_return_credit(item)
-        item["purchase_rate"] = _money_float(_to_decimal(item.get("purchase_rate")))
-        if item.get("gst_rate") is not None:
-            item["gst_rate"] = _money_float(_to_decimal(item.get("gst_rate")))
-    credit = _money_float(sum((_to_decimal(item["return_amount"]) for item in returns), Decimal("0")))
+            raise HTTPException(status_code=409, detail="Purchase return is already assigned to another purchase order")
+        if item.get("ledger_adjusted"):
+            raise HTTPException(status_code=409, detail="Legacy return already adjusted directly in the distributor ledger")
+
+    credit = _money_float(sum((_to_decimal(item.get("_manual_po_credit", 0)) for item in returns), Decimal("0")))
     return returns, credit
 
 
 def _apply_po_return_credit(po_totals: dict, returns: List[dict], credit: float) -> dict:
+    """Apply manually entered distributor credit to the PO payable."""
     credit = _money_float(_to_decimal(credit))
-
-    # Purchase return credit must reduce the final PO payable amount,
-    # including GST and other charges already included in grand_total.
     grand_total = _to_decimal(po_totals.get("grand_total", 0))
-    payable = _money_float(
-        max(Decimal("0"), grand_total - _to_decimal(credit))
-    )
-
+    payable = _money_float(max(Decimal("0"), grand_total - _to_decimal(credit)))
     return {
         "purchase_return_ids": [item["id"] for item in returns],
         "purchase_return_adjustment": credit,
         "purchase_return_credit": credit,
-
+        "purchase_return_credit_manual": True,
         "purchase_return_details": [
             {
                 "id": item["id"],
@@ -13499,24 +13235,11 @@ def _apply_po_return_credit(po_totals: dict, returns: List[dict], credit: float)
                 "medicine_name": item.get("medicine_name"),
                 "batch_number": item.get("batch_number"),
                 "expiry_date": item.get("expiry_date"),
-                "return_quantity": _money_float(
-                    _to_decimal(item.get("return_quantity", 0))
-                ),
-                "purchase_rate": _money_float(
-                    _to_decimal(item.get("purchase_rate", 0))
-                ),
-                "gst_rate": (
-                    _money_float(_to_decimal(item.get("gst_rate")))
-                    if item.get("gst_rate") is not None
-                    else None
-                ),
-                "return_amount": _money_float(
-                    _to_decimal(item.get("return_amount", 0))
-                ),
+                "return_quantity": _money_float(_to_decimal(item.get("return_quantity", 0))),
+                "return_credit": _money_float(_to_decimal(item.get("_manual_po_credit", 0))),
             }
             for item in returns
         ],
-
         "subtotal_after_purchase_return": payable,
         "final_payable_total": payable,
     }
@@ -13557,7 +13280,6 @@ async def eligible_po_purchase_returns(distributor_id: str, user: dict = Depends
             continue
         medicine = await db.medicines.find_one({"id": item.get("medicine_id")}, {"_id": 0}) if item.get("medicine_id") else None
         medicine = medicine or {}
-        credit = _purchase_return_credit(item)
         result.append({
             "id": item["id"], "medicine_id": item.get("medicine_id"),
             "medicine_name": item.get("medicine_name") or medicine.get("name"),
@@ -13565,14 +13287,10 @@ async def eligible_po_purchase_returns(distributor_id: str, user: dict = Depends
             "expiry_date": item.get("expiry_date") or medicine.get("expiry_date"),
             "manufacturer": item.get("manufacturer") or medicine.get("manufacturer"),
             "category": item.get("category") or medicine.get("category"),
-            "purchase_rate": float(item.get("purchase_rate", medicine.get("purchase_price", 0)) or 0),
-            "mrp": float(item.get("mrp", medicine.get("mrp", 0)) or 0),
-            "gst_rate": float(item.get("gst_rate", medicine.get("gst_rate", 0)) or 0),
             "available_return_quantity": float(item.get("return_quantity", 0) or 0),
             "return_quantity": float(item.get("return_quantity", 0) or 0),
             "distributor_id": item.get("distributor_id"),
             "distributor_name": item.get("distributor") or item.get("distributor_name"),
-            "calculated_return_credit_amount": credit, "return_amount": credit,
             "return_date": item.get("return_date"),
         })
     return result
