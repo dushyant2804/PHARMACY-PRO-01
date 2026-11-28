@@ -10181,6 +10181,8 @@ async def update_purchase_return(
         raise HTTPException(status_code=409, detail="Deleted purchase returns cannot be edited")
     if status == "settled_by_po":
         raise HTTPException(status_code=409, detail="Purchase return is settled in a purchase order and cannot be edited")
+    if current.get("ledger_adjusted") or current.get("adjust_distributor_ledger") or current.get("ledger_transaction_id"):
+        raise HTTPException(status_code=409, detail="Legacy ledger-adjusted returns cannot be edited; enter any new credit manually in a Purchase Order")
 
     changes = payload.model_dump(exclude_unset=True)
     if not changes:
