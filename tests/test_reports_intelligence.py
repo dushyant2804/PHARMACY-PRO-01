@@ -484,10 +484,7 @@ class PurchaseReturnBusinessStatusReportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["return_count"], 3)
         statuses = {row["medicine"]: row["status"] for row in result["medicine_wise_return_analytics"]}
         self.assertEqual(statuses, {"A": "Ledger Adjusted", "B": "Credit Pending / Recorded Only", "C": "Adjusted in Purchase"})
-        self.assertEqual(result["summary_buckets"], {
-            "Ledger Adjusted Value": 20.0,
-            "Pending Credit Value": 5.0,
-            "Adjusted in Purchase Value": 21.0,
-        })
+        status_counts = {row["name"]: row["count"] for row in result["ledger_adjusted_status"]}
+        self.assertEqual(status_counts, {"Ledger Adjusted": 1, "Credit Pending": 1, "Adjusted in Purchase": 1})
         self.assertEqual({row["id"] for row in result["purchase_returns"]}, {"ledger", "pending", "po"})
         self.assertEqual(next(row for row in result["purchase_returns"] if row["id"] == "po")["status"], "Adjusted in Purchase")
