@@ -13025,7 +13025,7 @@ def _money_float(value: Decimal) -> float:
 
 
 def _calculate_purchase_order_totals(payload: POCreate) -> dict:
-    """Calculate line-level discounts before GST, then apply any bill-level cash discount."""
+    """Calculate discounts and manual purchase-return credit before GST."""
     slab_subtotals: Dict[Decimal, Decimal] = defaultdict(Decimal)
     slab_line_discounts: Dict[Decimal, Decimal] = defaultdict(Decimal)
 
@@ -13044,7 +13044,15 @@ def _calculate_purchase_order_totals(payload: POCreate) -> dict:
     scheme_discount = _round_money(sum(slab_line_discounts.values(), Decimal("0")))
     after_line_discount = max(Decimal("0"), sub_total - scheme_discount)
     cash_discount = min(after_line_discount, _round_money(max(Decimal("0"), _to_decimal(payload.cash_discount))))
-    total_discount = scheme_discount + cash_discount
+    after_discounts = max(Decimal("0"), after_line_discount - cash_discount)
+
+    # The manually agreed distributor credit reduces the taxable PO base.
+    # Allocate it proportionally across GST slabs to preserve each slab's rate.
+    return_credit = _round_money(sum(
+        (max(Decimal("0"), _to_decimal(row.return_credit)) for row in payload.purchase_returns),
+        Decimal("0"),
+    ))
+    return_credit = min(after_discounts, return_credit)
 
     gst_breakup = []
     total_cgst = Decimal("0")
@@ -13059,8 +13067,13 @@ def _calculate_purchase_order_totals(payload: POCreate) -> dict:
             cash_discount * slab_after_line_discount / after_line_discount
             if after_line_discount > 0 else Decimal("0")
         )
-        slab_discount = line_discount + slab_cash_discount
-        slab_taxable = max(Decimal("0"), slab_subtotal - slab_discount)
+        slab_taxable_before_return = max(Decimal("0"), slab_after_line_discount - slab_cash_discount)
+        slab_return_credit = (
+            return_credit * slab_taxable_before_return / after_discounts
+            if after_discounts > 0 else Decimal("0")
+        )
+        slab_taxable = max(Decimal("0"), slab_taxable_before_return - slab_return_credit)
+        slab_discount = line_discount + slab_cash_discount + slab_return_credit
         slab_gst = slab_taxable * gst_rate / Decimal("100")
         slab_cgst = _round_money(slab_gst / Decimal("2"))
         slab_sgst = _round_money(slab_gst / Decimal("2"))
@@ -13088,7 +13101,8 @@ def _calculate_purchase_order_totals(payload: POCreate) -> dict:
         "sub_total": _money_float(sub_total),
         "scheme_discount": _money_float(scheme_discount),
         "cash_discount": _money_float(cash_discount),
-        "discount": _money_float(total_discount),
+        "discount": _money_float(scheme_discount + cash_discount),
+        "purchase_return_credit": _money_float(return_credit),
         "taxable_total": _money_float(taxable_total),
         "total_cgst": _money_float(total_cgst),
         "total_sgst": _money_float(total_sgst),
