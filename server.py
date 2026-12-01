@@ -13024,7 +13024,7 @@ def _money_float(value: Decimal) -> float:
     return float(_round_money(value))
 
 
-def _calculate_purchase_order_totals(payload: POCreate) -> dict:
+def _calculate_purchase_order_totals(payload: POCreate, purchase_return_credit: Decimal = Decimal("0")) -> dict:
     """Calculate line-level discounts before GST, then apply any bill-level cash discount."""
     slab_subtotals: Dict[Decimal, Decimal] = defaultdict(Decimal)
     slab_line_discounts: Dict[Decimal, Decimal] = defaultdict(Decimal)
@@ -13045,7 +13045,15 @@ def _calculate_purchase_order_totals(payload: POCreate) -> dict:
     after_line_discount = max(Decimal("0"), sub_total - scheme_discount)
     cash_discount = min(after_line_discount, _round_money(max(Decimal("0"), _to_decimal(payload.cash_discount))))
     total_discount = scheme_discount + cash_discount
+    requested_return_credit = _round_money(sum(
+        (max(Decimal("0"), _to_decimal(row.return_credit)) for row in payload.purchase_returns if row.return_credit is not None),
+        Decimal("0"),
+    ))
+    taxable_before_return_total = max(Decimal("0"), after_line_discount - cash_discount)
+    return_credit = min(requested_return_credit, taxable_before_return_total)
 
+    return_credit = min(after_line_discount - cash_discount, max(Decimal("0"), _round_money(purchase_return_credit)))
+    taxable_before_return_total = max(Decimal("0"), after_line_discount - cash_discount)
     gst_breakup = []
     total_cgst = Decimal("0")
     total_sgst = Decimal("0")
@@ -13060,7 +13068,12 @@ def _calculate_purchase_order_totals(payload: POCreate) -> dict:
             if after_line_discount > 0 else Decimal("0")
         )
         slab_discount = line_discount + slab_cash_discount
-        slab_taxable = max(Decimal("0"), slab_subtotal - slab_discount)
+        slab_taxable_before_return = max(Decimal("0"), slab_subtotal - slab_discount)
+        slab_return_credit = (
+            return_credit * slab_taxable_before_return / taxable_before_return_total
+            if taxable_before_return_total > 0 else Decimal("0")
+        )
+        slab_taxable = max(Decimal("0"), slab_taxable_before_return - slab_return_credit)
         slab_gst = slab_taxable * gst_rate / Decimal("100")
         slab_cgst = _round_money(slab_gst / Decimal("2"))
         slab_sgst = _round_money(slab_gst / Decimal("2"))
@@ -13071,6 +13084,7 @@ def _calculate_purchase_order_totals(payload: POCreate) -> dict:
             "gst_rate": _money_float(gst_rate),
             "sub_total": _money_float(slab_subtotal),
             "discount": _money_float(slab_discount),
+            "purchase_return_credit": _money_float(slab_return_credit),
             "taxable_total": _money_float(slab_taxable),
             "cgst": _money_float(slab_cgst),
             "sgst": _money_float(slab_sgst),
@@ -13089,6 +13103,7 @@ def _calculate_purchase_order_totals(payload: POCreate) -> dict:
         "scheme_discount": _money_float(scheme_discount),
         "cash_discount": _money_float(cash_discount),
         "discount": _money_float(total_discount),
+        "purchase_return_credit": _money_float(return_credit),
         "taxable_total": _money_float(taxable_total),
         "total_cgst": _money_float(total_cgst),
         "total_sgst": _money_float(total_sgst),
@@ -13221,8 +13236,9 @@ async def _resolve_po_purchase_returns(payload: POCreate, allow_po_id: Optional[
 def _apply_po_return_credit(po_totals: dict, returns: List[dict], credit: float) -> dict:
     """Apply manually entered distributor credit to the PO payable."""
     credit = _money_float(_to_decimal(credit))
-    grand_total = _to_decimal(po_totals.get("grand_total", 0))
-    payable = _money_float(max(Decimal("0"), grand_total - _to_decimal(credit)))
+    # Return credit has already reduced taxable value and GST in PO totals.
+    # Do not deduct it again from the final payable.
+    payable = _money_float(_to_decimal(po_totals.get("grand_total", 0)))
     return {
         "purchase_return_ids": [item["id"] for item in returns],
         "purchase_return_adjustment": credit,
@@ -13701,9 +13717,9 @@ async def create_po(
 
         return expiry[:5]
 
-    po_totals = _calculate_purchase_order_totals(payload)
-    timer.mark("po_validation_and_total_calculation")
     selected_returns, return_credit = await _resolve_po_purchase_returns(payload)
+    po_totals = _calculate_purchase_order_totals(payload, _to_decimal(return_credit))
+    timer.mark("po_validation_and_total_calculation")
     return_adjustment = _apply_po_return_credit(po_totals, selected_returns, return_credit)
     timer.mark("purchase_return_credit_resolution")
     po_no = await _next_po_no()
@@ -13873,8 +13889,8 @@ async def update_po(
     if not old_po:
         raise HTTPException(404, "PO not found")
 
-    po_totals = _calculate_purchase_order_totals(payload)
     selected_returns, return_credit = await _resolve_po_purchase_returns(payload, allow_po_id=po_id)
+    po_totals = _calculate_purchase_order_totals(payload, _to_decimal(return_credit))
     return_adjustment = _apply_po_return_credit(po_totals, selected_returns, return_credit)
     timer.mark("validation")
 
