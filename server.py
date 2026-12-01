@@ -13235,8 +13235,10 @@ async def _resolve_po_purchase_returns(payload: POCreate, allow_po_id: Optional[
 def _apply_po_return_credit(po_totals: dict, returns: List[dict], credit: float) -> dict:
     """Apply manually entered distributor credit to the PO payable."""
     credit = _money_float(_to_decimal(credit))
+    # Return credit has already reduced the taxable base inside
+    # _calculate_purchase_order_totals, so do not subtract it a second time.
     grand_total = _to_decimal(po_totals.get("grand_total", 0))
-    payable = _money_float(max(Decimal("0"), grand_total - _to_decimal(credit)))
+    payable = _money_float(max(Decimal("0"), grand_total))
     return {
         "purchase_return_ids": [item["id"] for item in returns],
         "purchase_return_adjustment": credit,
